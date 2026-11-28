@@ -91,10 +91,11 @@ const agentRoutes: FastifyPluginAsync<AgentRouteOptions> = async (fastify, optio
     }
   });
 
-  // POST /onboard - single-call, server-custody onboarding. Agent
-  // self-custody has been retired: the agent no longer generates a keypair
-  // or submits a public key here — the server does, internally, and stores
-  // the resulting private key encrypted (see AgentService.onboardWithCustody).
+  // POST /onboard - the legacy single-call onboarding. The agent does not
+  // generate a keypair or submit a public key here — the server does,
+  // internally, and stores the resulting private key encrypted (see
+  // AgentService.onboardWithCustody). An agent that holds its own key is
+  // created through the custody routes instead (POST /v1/agents).
   // Only { agentDid, vcId } comes back; no key material ever does.
   fastify.post('/onboard', async (request, reply) => {
     try {

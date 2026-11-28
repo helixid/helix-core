@@ -67,10 +67,11 @@ export function defaultKidFragment(did: string): string {
 }
 
 /**
- * The only Signer for now: an Ed25519 private key (raw 32-byte hex or PKCS8
- * DER seed hex, as `HELIX_SIGNING_KEY` already is) read from an environment
- * variable at every `sign()` call. The instance itself never holds the key,
- * so serialising or logging a Signer leaks nothing.
+ * The Signer for a key its owner holds: an Ed25519 private key (raw 32-byte
+ * hex or PKCS8 DER seed hex, as `HELIX_SIGNING_KEY` already is) read from an
+ * environment variable at every `sign()` call. The instance itself never
+ * holds the key, so serialising or logging a Signer leaks nothing. Keys
+ * Helix holds are signed with through a KeyStoreSigner instead.
  */
 export class EnvSigner implements Signer {
   readonly did: string;

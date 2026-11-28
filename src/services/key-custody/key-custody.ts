@@ -4,10 +4,10 @@
 // You may obtain a copy of the License at
 //    http://www.apache.org/licenses/LICENSE-2.0
 //
-// Server-side custody for agent private keys. Ported from
-// helix-server-enterprise's original hosted-only implementation — agent
-// self-custody has been retired, so every agent key (OSS and enterprise
-// alike) is now generated and held here rather than by the agent process.
+// Server-side custody for the private keys of agents made by the legacy
+// onboarding route (POST /v1/onboard). Ported from helix-server-enterprise's
+// original hosted-only implementation. Agents made through the custody
+// routes choose a Helix-held key (kept in the KeyStore) or a key of their own.
 // This is explicitly an interim, single-shared-key model: one AES-256-GCM
 // master key (config.HOSTED_KEY_ENCRYPTION_KEY) encrypts every agent's
 // private key. Anyone with that key can decrypt every agent's key — an
