@@ -317,7 +317,7 @@ describe('custody routes', () => {
   it('reports defaults and the conformance claim set', async () => {
     const a = await app();
     const defaults = await a.app.inject({ method: 'GET', url: '/v1/custody/defaults', headers: admin });
-    expect(defaults.json()).toEqual({ custody: { defaultKeyCustody: 'self', defaultDidHosting: 'helix' }, source: 'built-in' });
+    expect(defaults.json()).toEqual({ custody: { defaultKeyCustody: 'helix', defaultDidHosting: 'helix' }, source: 'built-in' });
     const custodial = (await post(a, '/v1/agents', { name: 'C', keyCustody: 'helix' })).json() as { did: string };
     const key = clientKey();
     const self = (await post(a, '/v1/services', { name: 'svc', domain: 'svc.example', requiredScopes: ['a'], keyCustody: 'self', publicKeyJwk: key.publicKeyJwk })).json() as { did: string };

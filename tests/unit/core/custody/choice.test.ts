@@ -4,6 +4,7 @@ import * as ed25519 from '@noble/ed25519';
 import { describe, expect, it } from 'vitest';
 import {
   BUILT_IN_CUSTODY_DEFAULTS,
+  SELF_CUSTODY_DEFAULTS,
   CUSTODY_LABEL_HELIX,
   CUSTODY_LABEL_SELF,
   CustodyChoiceInvalidError,
@@ -27,8 +28,9 @@ import {
 
 describe('custody choice (F-3 point 1)', () => {
   it('takes each member from the override, else the account preference, else the built-in default', () => {
+    // Harish, 2026-11-28: with no account preference the key is Helix-held and the DID Helix-hosted.
     expect(resolveCustodyChoice(undefined)).toEqual({
-      keyCustody: 'self',
+      keyCustody: 'helix',
       didHosting: 'helix',
       source: { keyCustody: 'built-in', didHosting: 'built-in' },
     });
@@ -63,8 +65,12 @@ describe('custody choice (F-3 point 1)', () => {
     expect(() => parseCustodyDefaults({ defaultKeyCustody: 'self', defaultDidHosting: 'own', extra: 1 })).toThrow(/unexpected/);
     expect(() => parseCustodyDefaults({ defaultKeyCustody: 'x', defaultDidHosting: 'own' })).toThrow(/defaultKeyCustody/);
     expect(() => parseCustodyDefaults({ defaultKeyCustody: 'self', defaultDidHosting: 'x' })).toThrow(/defaultDidHosting/);
-    expect(BUILT_IN_CUSTODY_DEFAULTS).toEqual({ defaultKeyCustody: 'self', defaultDidHosting: 'helix' });
+    expect(BUILT_IN_CUSTODY_DEFAULTS).toEqual({ defaultKeyCustody: 'helix', defaultDidHosting: 'helix' });
     expect(Object.isFrozen(BUILT_IN_CUSTODY_DEFAULTS)).toBe(true);
+    // The conformant choice, which a build that holds no keys states as its own default.
+    expect(SELF_CUSTODY_DEFAULTS).toEqual({ defaultKeyCustody: 'self', defaultDidHosting: 'helix' });
+    expect(Object.isFrozen(SELF_CUSTODY_DEFAULTS)).toBe(true);
+    expect(resolveCustodyChoice(undefined, SELF_CUSTODY_DEFAULTS)).toMatchObject({ keyCustody: 'self', didHosting: 'helix', source: { keyCustody: 'account' } });
   });
 
   it('labels custodial subjects custody: helix and only self-custody as conformant (point 5)', () => {

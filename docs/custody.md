@@ -19,7 +19,11 @@ Self-custody (`custody: self`) is the conformant tier. Only self-custody subject
 
 An account can set a preference, `custody.defaultKeyCustody` and `custody.defaultDidHosting`. New agents and services use it unless they choose otherwise. Existing ones keep their custody. The hosted build stores the preference per account (`GET` / `PUT /v1/account/custody`).
 
-A build without accounts has no preference. Its default is self-custody on Helix hosting.
+With no preference set, the default is a Helix-held key on Helix hosting. Holding your own key and hosting your own DID are a choice you make per agent, or once as the account preference. A build that cannot hold keys (the open-source server) states its own default: self-custody on Helix hosting.
+
+## Who issues an agent's identity credential
+
+An agent's DID document names a top-level `controller`. On the hosted build it is the agent's account DID; on a build without accounts it is the issuer DID from the environment (`HELIX_ISSUER_DID`, key in `HELIX_SIGNING_KEY`). That DID issues the agent's identity credential, and the credential's revocation entry sits on that DID's own status list, which the Helix API serves. A verifier accepts the list behind an agent's card when it is signed by the controller named in the agent's DID document, so a service needs no status-list configuration to accept Helix agents.
 
 ## Onboarding
 
