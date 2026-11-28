@@ -18,6 +18,10 @@
  *   with the signed entry; a redelivery gets the original entry back. With
  *   `authorizeSubmission`, a caller without the operator key may submit for
  *   the producers and tenant that authorizer grants it.
+ * - `POST /check`: `{ producer }` (a DID). Answers `{ ok: true }` when the
+ *   caller could submit for that producer right now, and the same 401 / 403
+ *   a submission would get when it could not. Nothing is recorded. An MCP
+ *   gate asks it at startup to print `HelixID: audit OK` or the reason.
  * - `GET /ledgers`, `GET /ledgers/:ledgerId/epochs`: ledgers and their epochs.
  * - `GET /ledgers/:ledgerId/epochs/:epochId/entries`: the stored entries of
  *   one epoch, exactly as stored (an export for offline verification).
@@ -84,6 +88,17 @@ function body<T>(schema: z.ZodType<T>, value: unknown): T {
 }
 
 const sequence = z.string().regex(/^(0|[1-9][0-9]*)$/);
+const checkBody = z.object({ producer: z.string().regex(/^did:[^\s]+$/).max(2048) }).strict();
+
+/**
+ * The submission a producer's own trail would send, as far as authorization
+ * reads it: the producer as a pairwise DID, itself as the tenant. Never
+ * recorded: it only asks the submission authorizer the question it answers.
+ */
+function probeSubmission(producer: string): AuditRecorderSubmission {
+  const party = { kind: 'pairwise_did', did: producer };
+  return { producerEvent: { source: { producer: party }, tenantRef: party }, encryptedEvidence: [] } as unknown as AuditRecorderSubmission;
+}
 const transitionBody = z.object({ reason: z.enum(AUDIT_EPOCH_TRANSITION_REASONS) }).strict();
 const holdTarget = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('ledger') }).strict(),
@@ -111,7 +126,8 @@ const auditRoutes: FastifyPluginAsync<AuditRouteOptions> = async (fastify, optio
     }
   };
   fastify.addHook('preHandler', async (request) => {
-    const submissionByPrincipal = options.authorizeSubmission !== undefined && request.routeOptions.url === `${fastify.prefix}/submissions`;
+    const submissionByPrincipal =
+      options.authorizeSubmission !== undefined && [`${fastify.prefix}/submissions`, `${fastify.prefix}/check`].includes(request.routeOptions.url ?? '');
     if (!submissionByPrincipal) requireAuditOperator(options.adminApiKey, request);
   });
 
@@ -120,6 +136,14 @@ const auditRoutes: FastifyPluginAsync<AuditRouteOptions> = async (fastify, optio
     const submission = parseAuditSubmissionWire(request.body);
     const context = await authorize(submission);
     return reply.status(201).send({ entry: await recorder.submit(submission, context) });
+  });
+
+  // Whether the caller could submit for `producer`: the submission's own authorization, with nothing recorded.
+  fastify.post('/check', async (request) => {
+    const authorize = isOperator(request) ? undefined : await options.authorizeSubmission!(request);
+    const { producer } = body(checkBody, request.body);
+    if (authorize !== undefined) await authorize(probeSubmission(producer));
+    return { ok: true, producer };
   });
 
   fastify.get('/ledgers', async () => {

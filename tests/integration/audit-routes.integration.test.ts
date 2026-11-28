@@ -176,6 +176,7 @@ describe('recorder routes (A-2)', () => {
     const { app } = await makeApp();
     for (const [method, url] of [
       ['POST', '/v1/audit/submissions'],
+      ['POST', '/v1/audit/check'],
       ['GET', '/v1/audit/ledgers'],
       ['GET', '/v1/audit/ledgers/x/verify'],
       ['POST', '/v1/audit/ledgers/x/epochs'],
@@ -221,7 +222,22 @@ describe('recorder routes (A-2)', () => {
     const otherProducer = { ...foreign, source: { ...foreign.source, producer: { kind: 'public_did' as const, did: 'did:web:other.example.com' } } };
     const forbidden = await app.inject({ method: 'POST', url: '/v1/audit/submissions', headers: principal, payload: { producerEvent: otherProducer } });
     expect(forbidden.statusCode).toBe(403);
-    // The authorizer opens submissions only: every other route stays operator-only.
+    // The check asks the same question and records nothing: ok for its own producer, 403 for another's, 401 without a key.
+    const before = (await app.inject({ method: 'GET', url: '/v1/audit/ledgers', headers: admin })).body;
+    const check = (headers: Record<string, string> | undefined, payload: unknown) => app.inject({ method: 'POST', url: '/v1/audit/check', ...(headers ? { headers } : {}), payload: payload as object });
+    const mine = await check(principal, { producer: 'did:web:orders.example.com' });
+    expect([mine.statusCode, mine.json()]).toEqual([200, { ok: true, producer: 'did:web:orders.example.com' }]);
+    expect((await check(principal, { producer: 'did:web:other.example.com' })).statusCode).toBe(403);
+    expect((await check(undefined, { producer: 'did:web:orders.example.com' })).statusCode).toBe(401);
+    expect((await check({ authorization: 'Bearer someone-else' }, { nonsense: true })).statusCode).toBe(401);
+    // The operator may write for anyone; a body that names no DID is a 400.
+    expect((await check(admin, { producer: 'did:web:anyone.example.com' })).json()).toEqual({ ok: true, producer: 'did:web:anyone.example.com' });
+    for (const bad of [{}, { producer: 'orders' }, { producer: 'did:web:orders.example.com', extra: 1 }]) {
+      const res = await check(principal, bad);
+      expect([res.statusCode, (res.json() as { error: { code: string } }).error.code]).toEqual([400, 'VALIDATION_ERROR']);
+    }
+    expect((await app.inject({ method: 'GET', url: '/v1/audit/ledgers', headers: admin })).body).toBe(before);
+    // The authorizer opens submissions and the check only: every other route stays operator-only.
     const ledgers = await app.inject({ method: 'GET', url: '/v1/audit/ledgers', headers: principal });
     expect(ledgers.statusCode).toBe(403);
   });
