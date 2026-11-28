@@ -165,7 +165,8 @@ export interface CustodyDidRecords {
 export interface CustodyCredentials {
   /** The responsible party of record when an agent names no owner (the Helix issuer). */
   readonly issuerDid: string;
-  issueIdentity(input: { agentDid: string; name: string; ownerDid: string }, requestId: string): Promise<{ id: string }>;
+  /** `issuerDid`: the agent's controller, which signs the credential and lists its revocation entry. */
+  issueIdentity(input: { agentDid: string; name: string; ownerDid: string; issuerDid?: string | undefined }, requestId: string): Promise<{ id: string }>;
   issueAttestations(input: { agentDid: string; capabilities: readonly string[] }, requestId: string): Promise<readonly { id: string }[]>;
   /**
    * Story C-E point 5: a fresh identity credential for the same agent after a
@@ -207,12 +208,14 @@ export interface CustodyServiceOptions {
   /** The origin Helix-hosted documents are reachable at, when it is not `https://<host>`. */
   publicOrigin?: string | undefined;
   /**
-   * An agent's DID document names its account's DID as the top-level
-   * `controller` (Harish, 2026-11-24): the owner DID the account system sets
-   * when the agent is created (`ownerDidOf`; enterprise: the account's issuer
-   * DID). Off where there are no accounts (helixid): the document then has
-   * no top-level `controller`. Each verification method's `controller` is the
-   * agent itself either way.
+   * Every agent's DID document names a top-level `controller`, and that DID
+   * issues the agent's identity credential and keeps its revocation entry
+   * (Harish, 2026-11-28). On: the controller is the agent's account DID, the
+   * owner DID the account system sets when the agent is created
+   * (`ownerDidOf`; enterprise: the account's issuer DID). Off, where there
+   * are no accounts (helixid), or for an agent with no owner DID: the
+   * controller is the Helix issuer (`HELIX_ISSUER_DID`). Each verification
+   * method's `controller` is the agent itself either way.
    */
   accountControlsAgents?: boolean | undefined;
   /** The DID service's document cache, dropped when a document changes. */
@@ -1339,13 +1342,24 @@ export class CustodyService implements CustodialKeys {
   private async issueCredential(record: CustodyRecordRow, context: CustodyContext): Promise<string> {
     const credentials = this.options.credentials;
     const identity = await credentials.issueIdentity(
-      { agentDid: record.did, name: record.name ?? record.did, ownerDid: record.ownerDid ?? credentials.issuerDid },
+      { agentDid: record.did, name: record.name ?? record.did, ownerDid: record.ownerDid ?? credentials.issuerDid, issuerDid: this.controllerOf(record) },
       context.requestId,
     );
     if (record.scopes && record.scopes.length > 0) {
       await credentials.issueAttestations({ agentDid: record.did, capabilities: record.scopes }, context.requestId);
     }
     return identity.id;
+  }
+
+  /**
+   * The DID an agent's document names as its top-level `controller`: its
+   * account's DID where accounts control agents, else the Helix issuer. The
+   * same DID issues the agent's identity credential, so a verifier accepts
+   * the list behind the agent's card. Services and owners have none.
+   */
+  private controllerOf(record: Pick<CustodyRecordRow, 'subjectType' | 'ownerDid'>): string | undefined {
+    if (record.subjectType !== 'agent') return undefined;
+    return this.options.accountControlsAgents === true && record.ownerDid ? record.ownerDid : this.options.credentials.issuerDid;
   }
 
   /** The DID document listing `keys` (current first) and the card anchored to it. */
@@ -1356,6 +1370,7 @@ export class CustodyService implements CustodialKeys {
     ownerEntityType?: EntityType,
   ): Promise<PublishedDocuments> {
     const urls = this.urlsFor(record.did, record.didHosting);
+    const controller = this.controllerOf(record);
     const [current, ...others] = keys;
     const currentBytes = publicKeyJwkBytes(current!.publicKeyJwk);
     // Story C-E: every key the subject had, current first, each superseded
@@ -1363,8 +1378,8 @@ export class CustodyService implements CustodialKeys {
     const document = versionDidDocument(
       buildDidDocument({
         did: record.did,
-        // An agent's document names its account's DID as its controller (see accountControlsAgents).
-        ...(this.options.accountControlsAgents === true && record.subjectType === 'agent' && record.ownerDid ? { controller: record.ownerDid } : {}),
+        // An agent's document names its controller: its account's DID, else the Helix issuer (see accountControlsAgents).
+        ...(controller === undefined ? {} : { controller }),
         publicKeyJwk: current!.publicKeyJwk,
         kid: current!.kid,
         alsoKnownAs: [didKeyFromPublicKey(currentBytes)],

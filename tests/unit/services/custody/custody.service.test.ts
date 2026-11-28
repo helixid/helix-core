@@ -60,8 +60,9 @@ function publishOwnDomain(h: Harness, documents: { didDocument: unknown; card: u
   h.web.set(documents.cardUrl, documents.card);
 }
 
-describe("the agent's account DID as its DID document's top-level controller (Harish, 2026-11-24)", () => {
+describe("the agent's controller: its DID document's top-level controller and the issuer of its identity credential (Harish, 2026-11-28)", () => {
   const ACCOUNT = 'did:web:helix.example:accounts:a0a0a0a0a0a0a0a0';
+  const HELIX = 'did:web:helix.example';
 
   it('custodial: the document and the stored DID name the account; the key names the agent', async () => {
     const h = harness({ accountControlsAgents: true });
@@ -72,6 +73,8 @@ describe("the agent's account DID as its DID document's top-level controller (Ha
     const stored = await h.dids.findDidById(created.did);
     expect(stored?.controller).toBe(ACCOUNT);
     expect((stored?.didDocument as { controller?: string }).controller).toBe(ACCOUNT);
+    // The same DID issues the identity credential, so the list behind the card is the account's.
+    expect(h.issued.map((entry) => entry.input)).toEqual([{ agentDid: created.did, name: 'Custodial', ownerDid: ACCOUNT, issuerDid: ACCOUNT }]);
   });
 
   it('self custody: the document published after helix init names the account too', async () => {
@@ -85,16 +88,20 @@ describe("the agent's account DID as its DID document's top-level controller (Ha
     );
     expect(enrolled.documents!.didDocument.controller).toBe(ACCOUNT);
     expect((await h.dids.findDidById(created.did))?.controller).toBe(ACCOUNT);
+    expect(h.issued.at(-1)!.input).toMatchObject({ agentDid: created.did, issuerDid: ACCOUNT });
   });
 
-  it('none without accounts (helixid), none for a service, none when no owner is known', async () => {
+  it('the Helix issuer without accounts (helixid) and when no owner is known; none for a service', async () => {
     const off = harness();
     const plain = await off.service.createAgent({ name: 'No accounts', keyCustody: 'helix', didHosting: 'helix', ownerDid: ACCOUNT }, off.context());
-    expect(plain.documents!.didDocument).not.toHaveProperty('controller');
-    expect((await off.dids.findDidById(plain.did))?.controller ?? undefined).toBeUndefined();
+    expect(plain.documents!.didDocument.controller).toBe(HELIX);
+    expect(plain.documents!.didDocument.verificationMethod[0]!.controller).toBe(plain.did);
+    expect((await off.dids.findDidById(plain.did))?.controller).toBe(HELIX);
+    expect(off.issued.at(-1)!.input).toMatchObject({ agentDid: plain.did, ownerDid: ACCOUNT, issuerDid: HELIX });
     const on = harness({ accountControlsAgents: true });
     const ownerless = await on.service.createAgent({ name: 'Ownerless', keyCustody: 'helix', didHosting: 'helix' }, on.context());
-    expect(ownerless.documents!.didDocument).not.toHaveProperty('controller');
+    expect(ownerless.documents!.didDocument.controller).toBe(HELIX);
+    expect(on.issued.at(-1)!.input).toMatchObject({ agentDid: ownerless.did, ownerDid: HELIX, issuerDid: HELIX });
     const service = await on.service.createService({ name: 'Svc', domain: 'svc.example', requiredScopes: ['read'], keyCustody: 'helix', didHosting: 'helix' }, on.context({ owner: ACCOUNT }));
     expect(service.documents!.didDocument).not.toHaveProperty('controller');
   });
@@ -133,7 +140,7 @@ describe('full custodial onboarding (point 3)', () => {
     expect(result.documents!.card).toMatchObject({ id: result.did, entityType: 'agent', name: 'Serverless Bot', kid: `${result.did}#key-1` });
     expect(result.documents!.didDocumentUrl).toBe(`https://${HOST}/agents/${result.did.split(':').pop()}/did.json`);
     // Story F-1's credentials: the identity credential (no custody claims: those stay in the custody record) and one attestation per scope.
-    expect(h.issued[0]!.input).toEqual({ agentDid: result.did, name: 'Serverless Bot', ownerDid: 'did:web:helix.example' });
+    expect(h.issued[0]!.input).toEqual({ agentDid: result.did, name: 'Serverless Bot', ownerDid: 'did:web:helix.example', issuerDid: 'did:web:helix.example' });
     expect(h.attested).toEqual([{ agentDid: result.did, capability: 'read:orders', vcId: 'att:test:1' }]);
     expect(await h.records.findRecord(result.did)).toMatchObject({ keyCustody: 'helix', didHosting: 'helix', credentialVcId: 'vc:test:1' });
     expect(events(h, CustodyEvents.CUSTODY_CHOSEN)).toEqual([
@@ -195,7 +202,7 @@ describe('self-custody onboarding (point 2) and the self-custody invariant', () 
     expect(enrolled).toMatchObject({ did: created.did, status: 'active', kid: `${created.did}#key-1`, vcId: 'vc:test:1' });
     expect(keyIn(await documentOf(h, created.did), enrolled.kid!)).toEqual({ ...key.publicKeyJwk });
     expect(enrolled.documents!.card.publicKeyJwk).toMatchObject({ x: key.publicKeyJwk.x });
-    expect(h.issued[0]!.input).toEqual({ agentDid: created.did, name: 'Self bot', ownerDid: 'did:web:helix.example' });
+    expect(h.issued[0]!.input).toEqual({ agentDid: created.did, name: 'Self bot', ownerDid: 'did:web:helix.example', issuerDid: 'did:web:helix.example' });
     expect(h.attested.map((entry) => [entry.agentDid, entry.capability])).toEqual([[created.did, 'read:orders']]);
     // The database holds no private key for the self-custody agent.
     expect(await h.keyStore.list(created.did)).toEqual([]);

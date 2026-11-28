@@ -119,6 +119,34 @@ describe('CredentialService', () => {
       expect((await vcRepo.findByVcId(bounded.id))!.expiresAt).toEqual(new Date('2027-01-01T00:00:00Z'));
     });
 
+    it("is issued by the agent's controller when one is named: its signature and its own status list (Harish, 2026-11-28)", async () => {
+      // An account whose key Helix holds in the KeyStore (the custody routes' owners), attached as custodial keys.
+      const accountDid = 'did:web:helix.example:accounts:a0a0a0a0a0a0a0a0';
+      const accountKey = '33'.repeat(32);
+      documents[accountDid] = testDidDocument(accountDid, derivePublicKey(accountKey));
+      const accountSigner = new EnvSigner({ did: accountDid, envVar: 'ACCOUNT_KEY', env: { ACCOUNT_KEY: accountKey } });
+      const asked: unknown[] = [];
+      service.attachCustodialKeys({
+        signerFor: async (did, subjectType, use) => {
+          asked.push([did, subjectType, use]);
+          return did === accountDid && subjectType === 'owner' ? accountSigner : undefined;
+        },
+        isActiveAgent: async () => false,
+      });
+      const identity = await service.issueIdentity({ agentDid: childDid, name: 'orders-agent', ownerDid: accountDid, issuerDid: accountDid }, 'req-acct');
+      expect(identity.issuer).toBe(accountDid);
+      expect(statusStore.claimStatusListEntry).toHaveBeenLastCalledWith(accountDid);
+      expect(asked).toContainEqual([accountDid, 'owner', { requestId: 'req-acct', purpose: 'identity' }]);
+      expect((await vcRepo.findByVcId(identity.id))!.issuerDid).toBe(accountDid);
+      expect((await verifyIdentityCredential(identity, resolve)).ok).toBe(true);
+      // A renewal keeps the issuer of the credential it renews.
+      const renewed = await service.renewIdentity(identity.id, {}, 'req-renew');
+      expect(renewed!.vc.issuer).toBe(accountDid);
+      // Naming the Helix issuer is the default spelled out; a controller whose key Helix does not hold is refused, never signed for.
+      expect((await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid, issuerDid: helixDid }, 'req')).issuer).toBe(helixDid);
+      await expect(service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid, issuerDid: 'did:web:someone.example' }, 'req')).rejects.toMatchObject({ code: ErrorCode.AGENT_KEY_NOT_FOUND });
+    });
+
     it('registers a subject DID this server has not seen, through the core resolver', async () => {
       didService.resolveDID.mockRejectedValueOnce(new HelixError(ErrorCode.DID_NOT_FOUND, 'nope', 404));
       await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');

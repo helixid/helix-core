@@ -26,13 +26,14 @@ import type { Signer } from '../../core/index.js';
  * signed by a custodial service; delegation hops Helix issues on behalf of a
  * custodial agent or service (`POST /v1/grants`, `/v1/grants/:id/hops`); and
  * (story L3-C) the issuer's own status list, which the StatusListPublisher
- * signs. There is no VP signing (story F-2 removed it). A custodial agent can
+ * signs; and an agent's identity credential, which its account's DID issues
+ * (Harish, 2026-11-28). There is no VP signing (story F-2 removed it). A custodial agent can
  * still sign its own hops and request proofs client side through the /sign
  * route.
  */
 export interface CustodialSigningUse {
   requestId: string;
-  purpose: 'grant' | 'hop' | 'status_list';
+  purpose: 'grant' | 'hop' | 'status_list' | 'identity';
 }
 
 /**

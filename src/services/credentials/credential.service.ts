@@ -14,9 +14,11 @@
  * Issuance side of KYA-OS story F-1: identity credentials, capability
  * attestations and delegation hops, each signed by the right Signer (the
  * Helix issuer, a key Helix holds in custody, or an owner's SDK through a
- * signed credential the request carries), each with its own entry on the
- * platform status list, and a copy of each kept in the `vcs` table for the
- * console. No private key is read here: signing goes through a Signer.
+ * signed credential the request carries), each with its own entry on its
+ * issuer's status list, and a copy of each kept in the `vcs` table for the
+ * console. An agent's identity credential is issued by the agent's
+ * controller: its account's DID, or the Helix issuer where there are no
+ * accounts. No private key is read here: signing goes through a Signer.
  */
 
 import {
@@ -67,7 +69,7 @@ import type { DidKeyRepository } from '../../repositories/did-key.repository.js'
 import type { IKeyCustody } from '../key-custody/key-custody.js';
 import type { IDIDService } from '../did/IDIDService.js';
 import { CustodySigner } from './custody-signer.js';
-import { CUSTODIAL_SIGNING_SUBJECTS, type CustodialKeys } from '../custody/custodial-keys.js';
+import { CUSTODIAL_SIGNING_SUBJECTS, type CustodialKeys, type CustodialSigningUse } from '../custody/custodial-keys.js';
 import type { BoundWindow, HopReissueInput, HopReissueResult, HopReissuer, KidHopsInput, PendingIssuerHop } from '../custody/hop-reissue.js';
 
 /** The two years a credential lives by default; attestations and hops may be shorter. */
@@ -95,6 +97,13 @@ export interface IssueIdentityInput {
   name: string;
   ownerDid: string;
   validUntil?: Date | null;
+  /**
+   * The DID that issues the credential and keeps its status entry on its own
+   * list: the `controller` the agent's DID document names (its account's
+   * DID; on a deployment without accounts, the Helix issuer). Helix must
+   * hold its key. Default: the Helix issuer.
+   */
+  issuerDid?: string | undefined;
 }
 
 export interface IssueAttestationsInput {
@@ -286,10 +295,10 @@ export class CredentialService implements HopReissuer {
    * pre-F-3 deployment still holds in did_keys. A self-custody subject's key
    * never reaches Helix: it signs its own hops.
    */
-  async signerFor(did: string, requestId = 'unspecified'): Promise<Signer> {
+  async signerFor(did: string, requestId = 'unspecified', purpose: CustodialSigningUse['purpose'] = 'hop'): Promise<Signer> {
     if (did === this.helixSigner.did) return this.helixSigner;
     for (const subjectType of CUSTODIAL_SIGNING_SUBJECTS) {
-      const signer = await this.custodialKeys?.signerFor(did, subjectType, { requestId, purpose: 'hop' });
+      const signer = await this.custodialKeys?.signerFor(did, subjectType, { requestId, purpose });
       if (signer) return signer;
     }
     const record = await this.keyRepository.findByDid(did);
@@ -344,8 +353,17 @@ export class CredentialService implements HopReissuer {
     this.auditIssued(credential, subjectDid, name, requestId, parentVcId ?? auditParent);
   }
 
+  /**
+   * The agent's identity credential, issued by the agent's controller
+   * (Harish, 2026-11-28): `issuerDid` signs it and its revocation entry sits
+   * on that DID's own list, which a verifier accepts because the agent's DID
+   * document names the same DID as its `controller`. A controller whose key
+   * Helix does not hold cannot issue here: the call is refused, never
+   * signed by someone else.
+   */
   async issueIdentity(input: IssueIdentityInput, requestId: string): Promise<SignedIdentityCredential> {
-    const statusEntry = await this.statusEntry(this.helixSigner.did);
+    const signer = input.issuerDid === undefined ? this.helixSigner : await this.signerFor(input.issuerDid, requestId, 'identity');
+    const statusEntry = await this.statusEntry(signer.did);
     const identity = await buildIdentityCredential(
       {
         agentDid: input.agentDid,
@@ -354,7 +372,7 @@ export class CredentialService implements HopReissuer {
         statusEntry,
         ...(input.validUntil ? { validUntil: input.validUntil.toISOString() } : {}),
       },
-      this.helixSigner,
+      signer,
     );
     await this.store(identity, input.agentDid, undefined, undefined, requestId);
     return identity;
@@ -382,6 +400,8 @@ export class CredentialService implements HopReissuer {
         name: previous.credentialSubject.name,
         ownerDid: previous.credentialSubject.responsibleParty,
         validUntil,
+        // The same issuer as the credential it renews: the agent's controller.
+        issuerDid: previous.issuer,
       },
       requestId,
     );

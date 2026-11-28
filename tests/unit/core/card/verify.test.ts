@@ -7,6 +7,7 @@ import {
   buildDIDDocument,
   buildEntityCard,
   buildStatusListCredential,
+  cardListKeepers,
   createStatusList,
   derivePublicKey,
   createStatusListChecker,
@@ -259,6 +260,24 @@ describe('createStatusListChecker', () => {
     // Unbound, the card's own DID keeps the URL: Helix's list (or anyone's but the agent's) is refused, fail closed.
     expect(await read(helixList)).toEqual({ revoked: true, fresh: false, code: 'status_list_mismatch', reason: `status list is signed by ${HELIX}, not ${AGENT}, who keeps ${LIST_URL}` });
     expect(await read(await listBy(ORG, ORG_KEY))).toMatchObject({ revoked: true, code: 'status_list_mismatch' });
+    // Harish, 2026-11-28: with no binding, the list is kept by the controller the card's DID document names (the
+    // account that issued the agent's identity credential): its list is read through verifyEntityCard, anyone else's refused.
+    const revocable = card({ revocation: { statusListCredential: LIST_URL, statusListIndex: '7' } });
+    const controlled = (controller: unknown) => async (did: string): Promise<DIDDocument | null> => (did === AGENT ? ({ ...documents[AGENT]!, controller } as DIDDocument) : (documents[did] ?? null));
+    const checkerFor = (list: unknown) => createStatusListChecker({ resolveDid: resolveAll as never, clock: () => NOW, lists: { [LIST_URL]: list } });
+    expect(await verifyEntityCard(revocable, { statusListChecker: checkerFor(helixList), resolveDid: controlled(HELIX) as never })).toMatchObject({ ok: true, revocation: { checked: true, revoked: false } });
+    expect(await verifyEntityCard(revocable, { statusListChecker: checkerFor(await listBy(ORG, ORG_KEY)), resolveDid: controlled(HELIX) as never })).toMatchObject({ ok: false, code: 'status_list_mismatch' });
+    // Several controllers: the one that signed the list is found; a set bit on a controller's list is final.
+    expect(await verifyEntityCard(revocable, { statusListChecker: checkerFor(helixList), resolveDid: controlled([ORG, HELIX, HELIX]) as never })).toMatchObject({ ok: true });
+    expect(await verifyEntityCard(revocable, { statusListChecker: checkerFor(await listBy(HELIX, HELIX_KEY, { encoded: revoked })), resolveDid: controlled([HELIX, ORG]) as never })).toMatchObject({ ok: false, code: 'card_revoked' });
+    // No controller named, a resolver that fails, or none given: the card's own DID keeps the list, as before.
+    expect(await cardListKeepers(AGENT, undefined)).toEqual([AGENT]);
+    expect(await cardListKeepers(AGENT, (async () => null) as never)).toEqual([AGENT]);
+    expect(await cardListKeepers(AGENT, (async () => { throw new Error('offline'); }) as never)).toEqual([AGENT]);
+    expect(await cardListKeepers(AGENT, controlled('not-a-did') as never)).toEqual([AGENT]);
+    expect(await cardListKeepers(AGENT, controlled([HELIX, ORG, HELIX]) as never)).toEqual([HELIX, ORG]);
+    // The legacy document names itself as controller: the agent's own list counts, Helix's does not.
+    expect(await verifyEntityCard(revocable, { statusListChecker: checkerFor(helixList), resolveDid: resolveAll as never })).toMatchObject({ ok: false, code: 'status_list_mismatch' });
     // Bound to another issuer, the configuration decides: the agent's own list no longer counts either.
     expect(await read(helixList, { [ORG]: [LIST_URL] })).toMatchObject({ code: 'status_list_mismatch' });
     expect(await read(await listBy(AGENT, AGENT_KEY), { [HELIX]: [LIST_URL] })).toMatchObject({ code: 'status_list_mismatch' });

@@ -48,7 +48,7 @@ import vcRoutes from './routes/vc/index.js';
 import statusListRoutes from './routes/status-list/index.js';
 import revocationRoutes from './routes/revocations/index.js';
 import eventRoutes from './routes/events/index.js';
-import verifyRoutes, { helixStatusListIssuers } from './routes/verify/index.js';
+import verifyRoutes from './routes/verify/index.js';
 import agentRoutes, { enrollmentOnboardingHandler } from './routes/agent/index.js';
 import entityCardRoutes from './routes/entity-card/index.js';
 import { credentialCardDetails, createEntityCardSource } from './services/entity-card/entity-card.source.js';
@@ -144,8 +144,10 @@ const vcService = new VCService(
   statusListCache,
   config.STATUS_LIST_CACHE_L1_TTL_SECONDS,
 );
-// Agent self-custody has been retired — every agent's private key is now
-// generated and held here, encrypted with this one shared master key. Unset
+// The legacy onboarding route (POST /v1/onboard) generates each agent's
+// private key here and holds it encrypted with this one shared master key
+// (agents made through the custody routes choose a Helix-held key or their
+// own, and keep it in the KeyStore instead). Unset
 // in dev falls back to a random per-process key (fine for local dev; means
 // encrypted DidKey rows don't survive a restart in that mode) — same
 // pattern as HOSTED_ACCESS_TOKEN_SECRET below it.
@@ -393,10 +395,10 @@ await app.register(revocationRoutes, {
 });
 await app.register(eventRoutes, { prefix: '/v1/events', signals: revocationSignals, adminApiKey: config.HELIX_ADMIN_API_KEY });
 // KYA-OS story F-2: the local verifier over HTTP; /v1/vp/verify is retired. It reads no database.
+// No status-list binding: the list behind an agent's card is signed by the controller its DID document names.
 await app.register(verifyRoutes, {
   prefix: '/v1/verify',
   allowLoopbackHttp: config.NODE_ENV !== 'production',
-  statusListIssuers: helixStatusListIssuers(config.HELIX_ISSUER_DID, config.API_BASE_URL),
 });
 await app.register(sessionRoutes, {
   prefix: '/v1/sessions',
