@@ -385,6 +385,12 @@ await app.register(statusListRoutes, {
   prefix: '/v1/status-list',
   statusLists: statusListService,
   adminApiKey: config.HELIX_ADMIN_API_KEY,
+  // An agent of this deployment claims an entry on its own list for a hand-off link it signs itself.
+  signedEntryClaims: {
+    resolveDid: resolvePublicDid,
+    apiBaseUrl: config.API_BASE_URL,
+    mayClaim: async (did) => (await consentAgentScopes(serviceProviderService)(did)) !== undefined,
+  },
 });
 // KYA-OS story L3-C: signed revocation requests, cascading, and the revocation signal (SSE + RFC 8935 push).
 await app.register(revocationRoutes, {

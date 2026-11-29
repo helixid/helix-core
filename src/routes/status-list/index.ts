@@ -11,12 +11,29 @@
 // limitations under the License.
 
 import { FastifyPluginAsync } from 'fastify';
-import { AdminAuthRequiredError } from '../../core/index.js';
+import { AdminAuthRequiredError, ErrorCode, HelixError, type DidResolver } from '../../core/index.js';
+import { MemoryJtiStore, verifySignedRequest, type JtiStore } from '../../services/consent/signed-request.js';
 import type { StatusListService } from '../../services/status-lists/status-list.service.js';
+
+/** An agent claiming an entry on its own status list, for a delegation link it signs itself. */
+export const STATUS_ENTRY_REQUEST_TYP = 'helix-status-entry+jwt';
+
+/** Lets an issuer claim an entry on its own list with a request it signs (no admin key). */
+export interface SignedEntryClaims {
+  resolveDid: DidResolver;
+  /** `<API>`: the request names `<API>/v1/status-list/entries` as its audience. */
+  apiBaseUrl: string;
+  /** Whether `did` may keep a list here: an agent this deployment knows. Anyone else is refused, so a stranger cannot make lists. */
+  mayClaim: (did: string) => Promise<boolean> | boolean;
+  jtis?: JtiStore | undefined;
+  clock?: (() => number) | undefined;
+}
 
 export interface StatusListRouteOptions {
   statusLists: StatusListService;
   adminApiKey?: string | undefined;
+  /** Omitted, only the admin key claims entries. */
+  signedEntryClaims?: SignedEntryClaims | undefined;
 }
 
 /**
@@ -32,12 +49,17 @@ export interface StatusListRouteOptions {
  * - `PUT /v1/status-list/:listId`: the list its issuer signed; accepted only
  *   with the stored bits and a proof by that issuer's assertion key.
  * - `POST /v1/status-list` (admin): creates a list for a list id.
- * - `POST /v1/status-list/entries` (admin): an entry on an issuer's own list,
- *   for a credential that issuer signs itself (self-custody): the issuer
- *   puts the entry in the credential, then signs the list when it changes.
+ * - `POST /v1/status-list/entries`: an entry on an issuer's own list, for a
+ *   credential that issuer signs itself (a hand-off link an agent signs in
+ *   its SDK): the issuer puts the entry in the credential. Either
+ *   `{request}`, a JWS the issuer signs (typ `helix-status-entry+jwt`; the
+ *   entry is on the signer's own list, never another's), or `{issuer}` with
+ *   the admin key. An issuer that holds its own key signs the list too
+ *   (the two routes above); Helix signs it for a key it holds.
  */
 const statusListRoutes: FastifyPluginAsync<StatusListRouteOptions> = async (fastify, options) => {
-  const { statusLists, adminApiKey } = options;
+  const { statusLists, adminApiKey, signedEntryClaims } = options;
+  const jtis = signedEntryClaims?.jtis ?? new MemoryJtiStore(signedEntryClaims?.clock);
 
   function requireAdmin(request: { headers: Record<string, string | string[] | undefined> }): void {
     const submitted = request.headers['x-admin-api-key'];
@@ -71,10 +93,34 @@ const statusListRoutes: FastifyPluginAsync<StatusListRouteOptions> = async (fast
 
   fastify.post(
     '/entries',
-    { schema: { body: { type: 'object', required: ['issuer'], properties: { issuer: { type: 'string', pattern: '^did:' } }, additionalProperties: false } } },
+    {
+      schema: {
+        body: {
+          type: 'object',
+          properties: { issuer: { type: 'string', pattern: '^did:' }, request: { type: 'string', minLength: 1, maxLength: 8192 } },
+          oneOf: [{ required: ['issuer'] }, { required: ['request'] }],
+          additionalProperties: false,
+        },
+      },
+    },
     async (request, reply) => {
-      requireAdmin(request);
-      return reply.code(201).send(await statusLists.statusEntryFor((request.body as { issuer: string }).issuer));
+      const body = request.body as { issuer?: string; request?: string };
+      if (body.request === undefined || signedEntryClaims === undefined) {
+        requireAdmin(request);
+        if (body.issuer === undefined) throw new HelixError(ErrorCode.VALIDATION_ERROR, 'issuer is required', 400);
+        return reply.code(201).send(await statusLists.statusEntryFor(body.issuer));
+      }
+      const claims = await verifySignedRequest(body.request, {
+        typ: STATUS_ENTRY_REQUEST_TYP,
+        audience: `${signedEntryClaims.apiBaseUrl}/v1/status-list/entries`,
+        resolveDid: signedEntryClaims.resolveDid,
+        jtis,
+        clock: signedEntryClaims.clock,
+      });
+      if (!(await signedEntryClaims.mayClaim(claims.iss))) {
+        throw new HelixError(ErrorCode.REVOCATION_FORBIDDEN, `${claims.iss} is not an agent known to this deployment`, 403);
+      }
+      return reply.code(201).send(await statusLists.statusEntryFor(claims.iss));
     },
   );
 

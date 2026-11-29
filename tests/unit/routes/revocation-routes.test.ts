@@ -23,7 +23,8 @@ import { RevocationService } from '../../../src/services/revocation/revocation.s
 import { InProcessSignalBus, RedisSignalBus, RevocationSignalPublisher, type RedisPubSubLike, type RevocationEvent } from '../../../src/services/revocation/signal-publisher.js';
 import revocationRoutes from '../../../src/routes/revocations/index.js';
 import eventRoutes from '../../../src/routes/events/index.js';
-import statusListRoutes from '../../../src/routes/status-list/index.js';
+import statusListRoutes, { STATUS_ENTRY_REQUEST_TYP } from '../../../src/routes/status-list/index.js';
+import { signRequest } from '../../../src/services/consent/signed-request.js';
 import { testDidDocument } from '../../utils/didDocuments.js';
 
 const API = 'https://api.helix.test';
@@ -49,7 +50,7 @@ interface Stack {
   identityId: string;
 }
 
-async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFor?: boolean; maxParamLength?: number } = {}): Promise<Stack> {
+async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFor?: boolean; maxParamLength?: number; signedEntryClaims?: false } = {}): Promise<Stack> {
   const repo = new VcRepository();
   const audit = new TestAuditTrail();
   const publisher = new StatusListPublisher({
@@ -76,7 +77,12 @@ async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFo
   });
   const app = Fastify({ logger: false, ...(options.maxParamLength === undefined ? {} : { routerOptions: { maxParamLength: options.maxParamLength } }) });
   app.setErrorHandler(errorHandler);
-  await app.register(statusListRoutes, { prefix: '/v1/status-list', statusLists, adminApiKey: ADMIN });
+  await app.register(statusListRoutes, {
+    prefix: '/v1/status-list',
+    statusLists,
+    adminApiKey: ADMIN,
+    ...(options.signedEntryClaims === false ? {} : { signedEntryClaims: { resolveDid: resolve, apiBaseUrl: API, mayClaim: (did: string) => did === ownerDid } }),
+  });
   await app.register(revocationRoutes, {
     prefix: '/v1/revocations',
     revocations,
@@ -167,6 +173,38 @@ describe('status-list routes', () => {
     expect(entry.statusCode).toBe(201);
     expect(entry.json()).toMatchObject({ type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '0', statusListCredential: `${API}/v1/status-list/${statusListIdFor(ownerDid, helixDid)}` });
     expect((await s.app.inject({ method: 'POST', url: '/v1/status-list/entries', headers: { 'x-admin-api-key': ADMIN }, payload: { issuer: 'nope' } })).statusCode).toBe(400);
+  });
+
+  it('hands an agent an entry on its own list for a request it signs, and nobody an entry on another\'s', async () => {
+    const audience = `${API}/v1/status-list/entries`;
+    const claim = async (jws: string) => s.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: { request: jws } });
+    const first = await claim(await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience));
+    expect(first.statusCode).toBe(201);
+    const list = `${API}/v1/status-list/${statusListIdFor(ownerDid, helixDid)}`;
+    expect(first.json()).toMatchObject({ type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '0', statusListCredential: list });
+    // The entry is always on the signer's own list, whatever else the request names.
+    const second = await claim(await signRequest({ issuer: helixDid }, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience));
+    expect(second.json()).toMatchObject({ statusListIndex: '1', statusListCredential: list });
+    // A DID this deployment does not know as an agent keeps no list here.
+    const stranger = await claim(await signRequest({}, helixSigner, STATUS_ENTRY_REQUEST_TYP, audience));
+    expect(stranger.statusCode).toBe(403);
+    expect(stranger.json().error.code).toBe(ErrorCode.REVOCATION_FORBIDDEN);
+    // Another kind of request, another route's request, a request used twice, or one signed by another key.
+    expect((await claim(await signRequest({}, ownerSigner, 'kya-os-revocation+jwt', audience))).statusCode).toBe(400);
+    expect((await claim(await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, `${API}/v1/revocations`))).statusCode).toBe(400);
+    const once = await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience);
+    expect((await claim(once)).statusCode).toBe(201);
+    expect((await claim(once)).statusCode).toBe(400);
+    const forged = await signRequest({}, { ...helixSigner, did: ownerDid, kid: ownerSigner.kid, sign: (data: Uint8Array) => helixSigner.sign(data) }, STATUS_ENTRY_REQUEST_TYP, audience);
+    expect((await claim(forged)).statusCode).toBeGreaterThanOrEqual(400);
+    // Both forms at once, or neither, is not a request.
+    expect((await s.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: { issuer: ownerDid, request: once } })).statusCode).toBe(400);
+    expect((await s.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: {} })).statusCode).toBe(400);
+    // A deployment that does not take signed claims asks for the admin key.
+    const closed = await stack({ signedEntryClaims: false });
+    expect((await closed.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: { request: await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience) } })).statusCode).toBe(403);
+    expect((await closed.app.inject({ method: 'POST', url: '/v1/status-list/entries', headers: { 'x-admin-api-key': ADMIN }, payload: { request: 'a.b.c' } })).statusCode).toBe(400);
+    await closed.app.close();
   });
 
   it('serves the list of an issuer whose list id is longer than 100 characters, with the router setting server.ts uses', async () => {
