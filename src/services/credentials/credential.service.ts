@@ -596,18 +596,16 @@ export class CredentialService implements HopReissuer {
   }
 
   /**
-   * A root hop signed by a user's own did:key at consent (story L3-H point 3):
-   * `issuer` is the user, never Helix nor the service; the entry goes on the
-   * user's own status list (L3-C), which the same key signs. Only the consent
-   * service calls this, with the Signer of the user key the click unlocked,
-   * so no route can sign as a user. `name` is `renewed` for a renewal inside
-   * the consented window, which `parentRef` then links to the hop it renews.
+   * The grant a user's own did:key signs at consent: `issuer` is the user,
+   * never Helix nor the service; the entry goes on the user's own status
+   * list, which the same key signs. Only the consent service calls this,
+   * with the Signer of the user key the click unlocked, so no route can sign
+   * as a user. One grant per approval, valid as long as the user chose.
    */
   async issueUserRootHop(
     signer: Signer,
     input: Omit<IssueRootHopInput, 'issuer' | 'validUntil'> & { validUntil: string },
     requestId: string,
-    renews?: string,
   ): Promise<SignedDelegationHop> {
     const statusEntry = await this.statusEntry(signer.did);
     const hop = await buildDelegationHop(
@@ -618,6 +616,9 @@ export class CredentialService implements HopReissuer {
         ...(input.caveats === undefined ? {} : { caveats: input.caveats }),
         validUntil: input.validUntil,
         statusEntry,
+        // The first link of a consent chain: the user is who the chain acts on behalf of.
+        onBehalfOf: signer.did,
+        issuerType: 'user',
       }),
       signer,
     );
@@ -625,8 +626,20 @@ export class CredentialService implements HopReissuer {
     if (!evaluation.ok) {
       throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, evaluation.reasons.join('; '), 400);
     }
-    await this.store(hop, input.invoker, [...input.allowedAction], undefined, requestId, renews === undefined ? 'issued' : 'renewed', signer.did, renews);
+    await this.store(hop, input.invoker, [...input.allowedAction], undefined, requestId, 'issued', signer.did);
     return hop;
+  }
+
+  /**
+   * The first links `issuerDid` signed (a user's grants), oldest first, each
+   * with its status; only those given to `agentDid` when it is named.
+   */
+  async grantsIssuedBy(issuerDid: string, agentDid?: string): Promise<StoredCredential<SignedDelegationHop>[]> {
+    const records = await this.vcRepo.findMany({ issuerDid, ...(agentDid === undefined ? {} : { subjectDid: agentDid }) });
+    return records
+      .filter((record) => record.vcType === DELEGATION_CREDENTIAL_TYPE && !record.parentVcId)
+      .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId))
+      .map((record) => stored<SignedDelegationHop>(record));
   }
 
   /** The chain a stored hop sits on, root to leaf, by following `parentVcId`. */
@@ -691,6 +704,9 @@ export class CredentialService implements HopReissuer {
         ...(input.caveats === undefined ? {} : { caveats: input.caveats }),
         validUntil: input.validUntil ?? parent.validUntil,
         statusEntry,
+        // A link under another: on behalf of whoever issued the first link, and signed by the agent that held the parent.
+        onBehalfOf: parentChain[0]!.credentialSubject.onBehalfOf ?? parentChain[0]!.issuer,
+        issuerType: 'agent',
       },
       signer,
     );
@@ -772,6 +788,9 @@ export class CredentialService implements HopReissuer {
           ...(hop.validFrom === undefined ? {} : { validFrom: hop.validFrom }),
           validUntil: hop.validUntil,
           statusEntry: await this.statusEntry(signer.did),
+          // A reissue keeps who the chain acts on behalf of and what its issuer is.
+          ...(subject.onBehalfOf === undefined ? {} : { onBehalfOf: subject.onBehalfOf }),
+          ...(subject.issuerType === undefined ? {} : { issuerType: subject.issuerType }),
         },
         signer,
       );

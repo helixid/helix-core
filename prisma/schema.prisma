@@ -410,7 +410,8 @@ model UserKey {
   @@map("user_keys")
 }
 
-// What a user approved on the consent page (consentType user-signed).
+// No longer written or read (2026-11-28): a consent is the one grant the user signed, nothing more.
+// The table stays until a later migration drops it.
 model UserConsent {
   id                 String    @id
   requestId          String

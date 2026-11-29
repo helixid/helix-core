@@ -64,7 +64,7 @@ import { CustodyService } from './services/custody/custody.service.js';
 import { CustodyRecheckScheduler, custodyRecheckSettings } from './services/custody/custody-recheck.js';
 import custodyRoutes from './routes/custody/index.js';
 import { ConsentRepository } from './repositories/consent.repository.js';
-import { UserKeyService } from './services/consent/user-key.service.js';
+import { UserKeyService, userKeyGrantsFrom } from './services/consent/user-key.service.js';
 import { ConsentService } from './services/consent/consent.service.js';
 import { consentAgentScopes, consentServiceDirectory } from './services/consent/directory.js';
 import { actsOnUserConsent } from './services/consent/acts-on-user-consent.js';
@@ -267,7 +267,7 @@ statusListPublisher.attachCustodialKeys(custodyService);
 // KYA-OS story L3-H: the root of a consent chain is signed by the user's pairwise did:key
 // (KeyStore, subjectType consent), only on the user's click on the consent page.
 const consentRepository = new ConsentRepository(prisma, sqlite);
-const userKeyService: UserKeyService = new UserKeyService({ repo: consentRepository, keyStore, audit: auditTrail });
+const userKeyService: UserKeyService = new UserKeyService({ repo: consentRepository, keyStore, grantsOf: userKeyGrantsFrom(credentialService), audit: auditTrail });
 const consentService = new ConsentService({
   repo: consentRepository,
   userKeys: userKeyService,

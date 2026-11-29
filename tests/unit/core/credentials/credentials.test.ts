@@ -214,6 +214,18 @@ describe('delegation hop', () => {
     await expect(buildDelegationHop({ ...root, parentCapability: 'p', invocationTarget: '' }, owner.signer)).rejects.toThrow('invocationTarget is required');
     await expect(buildDelegationHop(rootHopInput({ ...root, allowedAction: ['', 'x'] }), owner.signer)).rejects.toThrow('allowedAction must be');
     await expect(buildDelegationHop(rootHopInput({ ...root, validUntil: undefined as never }), owner.signer)).rejects.toThrow('validUntil is required');
+    await expect(buildDelegationHop(rootHopInput({ ...root, onBehalfOf: 'owner' }), owner.signer)).rejects.toThrow('onBehalfOf must be a DID');
+    await expect(buildDelegationHop(rootHopInput({ ...root, issuerType: 'service' as never }), owner.signer)).rejects.toThrow('issuerType must be user or agent');
+  });
+
+  it('says who the chain acts on behalf of and what its issuer is, when given, and the link still passes the schema', async () => {
+    const hop = await buildDelegationHop(rootHopInput({ ...root, onBehalfOf: owner.did, issuerType: 'user' }), owner.signer);
+    expect(hop.credentialSubject).toMatchObject({ onBehalfOf: owner.did, issuerType: 'user' });
+    expect(await verifyDelegationHop(hop, resolve)).toMatchObject({ ok: true, issuer: owner.did });
+    // Either value is part of what is signed, and nothing else may be named.
+    expect(await verifyDelegationHop({ ...hop, credentialSubject: { ...hop.credentialSubject, issuerType: 'agent' } }, resolve)).toMatchObject({ ok: false, reason: 'signature_invalid' });
+    expect(await verifyDelegationHop({ ...hop, credentialSubject: { ...hop.credentialSubject, issuerType: 'service' } }, resolve)).toMatchObject({ ok: false, reason: 'schema_invalid' });
+    expect(await verifyDelegationHop({ ...hop, credentialSubject: { ...hop.credentialSubject, onBehalfOf: 'owner' } }, resolve)).toMatchObject({ ok: false, reason: 'schema_invalid' });
   });
 
   it('refuses a hop with an unknown subject member (Core L3.5a) and a hop whose proof does not hold', async () => {

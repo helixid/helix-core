@@ -26,8 +26,8 @@ import { randomUUID } from 'node:crypto';
 
 /** A service creating a consent request. */
 export const CONSENT_REQUEST_TYP = 'helix-consent-request+jwt';
-/** An agent renewing the hop it holds. */
-export const CONSENT_RENEWAL_TYP = 'helix-consent-renewal+jwt';
+/** An agent reading back the grants a user gave it. */
+export const CONSENT_LOOKUP_TYP = 'helix-consent-lookup+jwt';
 /** A service withdrawing a user's consent on the user's behalf. */
 export const CONSENT_WITHDRAWAL_TYP = 'helix-consent-withdrawal+jwt';
 

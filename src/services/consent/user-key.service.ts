@@ -44,17 +44,33 @@ import {
   type Signer,
 } from '../../core/index.js';
 import type { ConsentRepository, UserKeyRow } from '../../repositories/consent.repository.js';
+import type { CredentialService } from '../credentials/credential.service.js';
 
 /** A key generated for an approval that never signed (the signing failed) is shredded after this long. */
 export const ORPHAN_USER_KEY_MS = 60 * 60 * 1000;
 
-export type UserKeyRepository = Pick<
-  ConsentRepository,
-  'createUserKey' | 'findUserKey' | 'findLiveUserKey' | 'listLiveUserKeys' | 'markUserKeyShredded' | 'listConsents'
->;
+export type UserKeyRepository = Pick<ConsentRepository, 'createUserKey' | 'findUserKey' | 'findLiveUserKey' | 'listLiveUserKeys' | 'markUserKeyShredded'>;
+
+/** A grant a user key signed: its id and when it ends. */
+export interface UserKeyGrant {
+  id: string;
+  validUntil: string;
+}
+
+/** `grantsOf` read from the credentials this deployment stores. */
+export function userKeyGrantsFrom(credentials: Pick<CredentialService, 'grantsIssuedBy'>): (userDid: string) => Promise<UserKeyGrant[]> {
+  return async (userDid) => (await credentials.grantsIssuedBy(userDid)).map((grant) => ({ id: grant.vcId, validUntil: grant.credential.validUntil }));
+}
 
 export interface UserKeyServiceOptions {
   repo: UserKeyRepository;
+  /**
+   * Every grant the user key `userDid` signed, revoked or not (a host passes
+   * `CredentialService.grantsIssuedBy`). The key is kept until the last of
+   * them has ended, so the user's own revocation list stays signable for as
+   * long as a grant on it could still be presented.
+   */
+  grantsOf: (userDid: string) => Promise<readonly UserKeyGrant[]>;
   /** Must offer `generateDidKey` (DbKeyStore does). */
   keyStore: KeyStore;
   audit?: AuditTrail | undefined;
@@ -73,6 +89,7 @@ export function serviceUserRefOf(serviceDid: string, serviceUserId: string): str
 export class UserKeyService {
   readonly #repo: UserKeyRepository;
   readonly #keyStore: KeyStore;
+  readonly #grantsOf: UserKeyServiceOptions['grantsOf'];
   readonly #audit: AuditTrail | undefined;
   readonly #clock: () => number;
   #timer: ReturnType<typeof setInterval> | undefined;
@@ -83,6 +100,7 @@ export class UserKeyService {
     }
     this.#repo = options.repo;
     this.#keyStore = options.keyStore;
+    this.#grantsOf = options.grantsOf;
     this.#audit = options.audit;
     this.#clock = options.clock ?? Date.now;
   }
@@ -137,26 +155,21 @@ export class UserKeyService {
   }
 
   /**
-   * Destroys the private half of every user key no consent needs any more:
-   * every consent it signed is closed and every hop past its `validUntil`
-   * (a key that never signed is shredded after ORPHAN_USER_KEY_MS). Returns
-   * the DIDs shredded. The DID string and all records stay.
+   * Destroys the private half of every user key no grant needs any more:
+   * every grant it signed is past its `validUntil` (a key that never signed
+   * is shredded after ORPHAN_USER_KEY_MS). Returns the DIDs shredded. The DID
+   * string and all records stay.
    */
   async shredExpiredUserKeys(now: number = this.#clock()): Promise<string[]> {
     const shredded: string[] = [];
     for (const key of await this.#repo.listLiveUserKeys()) {
-      const consents = await this.#repo.listConsents({ userDid: key.did });
-      const done =
-        consents.length === 0
-          ? key.createdAt.getTime() + ORPHAN_USER_KEY_MS <= now
-          : consents.every(
-              (consent) => (consent.withdrawnAt !== null || consent.windowUntil.getTime() <= now) && consent.lastHopUntil.getTime() <= now,
-            );
+      const grants = await this.#grantsOf(key.did);
+      const done = grants.length === 0 ? key.createdAt.getTime() + ORPHAN_USER_KEY_MS <= now : grants.every((grant) => Date.parse(grant.validUntil) <= now);
       if (!done) continue;
       await this.#keyStore.shred({ did: key.did, kid: key.kid });
       if (await this.#repo.markUserKeyShredded(key.did, new Date(now))) {
         shredded.push(key.did);
-        this.#record('user_key_shredded', key, { consents: consents.map((consent) => consent.id) });
+        this.#record('user_key_shredded', key, { grants: grants.map((grant) => grant.id) });
       }
     }
     return shredded;

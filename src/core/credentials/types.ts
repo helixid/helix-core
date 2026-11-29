@@ -107,7 +107,15 @@ export interface ZcapCapability {
   invocationTarget: string;
   allowedAction: string[];
   caveats?: Caveat[];
+  /** The DID that issued the first link of the chain: the user who consented, or the agent that started a hand-off. */
+  onBehalfOf?: string;
+  /** What this link's issuer is: a `user` (no agent card) or an `agent` (it has one). */
+  issuerType?: LinkIssuerType;
 }
+
+/** What issued a link: a user (the consent step) or an agent (a hand-off, or a link under another). */
+export const LINK_ISSUER_TYPES = ['user', 'agent'] as const;
+export type LinkIssuerType = (typeof LINK_ISSUER_TYPES)[number];
 
 /** One delegation hop: SPEC.md §6.10 (VC 2.0 + ZCAP-LD, Bitstring status, eddsa-jcs-2022). */
 export interface DelegationCredential {

@@ -179,7 +179,7 @@ export { default as serviceProviderRoutes } from './routes/service-provider/inde
 export type { ServiceProviderAction, ServiceProviderRouteOptions } from './routes/service-provider/index.js';
 // KYA-OS story L3-H: the root delegation signed by the user's did:key at consent.
 export { default as consentRoutes, readCookie, type ConsentRouteOptions } from './routes/consent/index.js';
-export { ConsentService, readUnsignedGrant, CONSENT_PAGE_COOKIE, DEFAULT_CONSENT_REQUEST_TTL_SECONDS, DEFAULT_MAX_CONSENT_WINDOW_SECONDS } from './services/consent/consent.service.js';
+export { ConsentService, readUnsignedGrant, CONSENT_PAGE_COOKIE, CONSENT_WITHDRAWN_REASON, DEFAULT_CONSENT_REQUEST_TTL_SECONDS, DEFAULT_MAX_CONSENT_WINDOW_SECONDS } from './services/consent/consent.service.js';
 export type {
   ApprovedConsent,
   ConsentPage,
@@ -188,14 +188,15 @@ export type {
   ConsentServiceInfo,
   ConsentServiceOptions,
   CreatedConsentRequest,
-  RenewedHop,
   WithdrawnConsent,
 } from './services/consent/consent.service.js';
-export { UserKeyService, serviceUserRefOf, ORPHAN_USER_KEY_MS } from './services/consent/user-key.service.js';
-export type { UserKeyServiceOptions, UserKeyRepository } from './services/consent/user-key.service.js';
+export { UserKeyService, serviceUserRefOf, userKeyGrantsFrom, ORPHAN_USER_KEY_MS } from './services/consent/user-key.service.js';
+export type { UserKeyServiceOptions, UserKeyRepository, UserKeyGrant } from './services/consent/user-key.service.js';
+export { CONSENT_DURATIONS, CONSENT_WINDOW_CHOICE, consentDurationChoices, chosenValidUntil } from './services/consent/duration.js';
+export type { ConsentDurationChoice } from './services/consent/duration.js';
 export {
   CONSENT_REQUEST_TYP,
-  CONSENT_RENEWAL_TYP,
+  CONSENT_LOOKUP_TYP,
   CONSENT_WITHDRAWAL_TYP,
   SIGNED_REQUEST_SKEW_SECONDS,
   MemoryJtiStore,
@@ -213,7 +214,6 @@ export type {
   ConsentRequestRow,
   ConsentRequestStatus,
   UnsignedRootGrant,
-  UserConsentRow,
   UserKeyRow,
 } from './repositories/consent.repository.js';
 export { CONSENT_SQLITE_DDL } from './repositories/drivers/consent.drivers.js';

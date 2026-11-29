@@ -60,6 +60,8 @@ export interface CredentialRevokedInput {
   revoker?: string | undefined;
   /** The credential the revocation was asked for, when this one is its descendant (SPEC 6.5 cascade). */
   cascadeFrom?: string | undefined;
+  /** Why the credential asked for was revoked, when the caller says (`consent_withdrawn`). */
+  reason?: string | undefined;
 }
 
 /**
@@ -78,7 +80,7 @@ export function credentialRevoked(input: CredentialRevokedInput): AuditEventInpu
     correlationId: input.requestId,
     ...(actor !== undefined ? { actor } : {}),
     ...(resource !== undefined ? { resource } : {}),
-    ...(cascade ? { reason: { code: 'ancestor_revoked' } } : {}),
+    ...(cascade ? { reason: { code: 'ancestor_revoked' } } : input.reason === undefined ? {} : { reason: { code: input.reason } }),
     details: {
       family: 'delegation',
       phase: cascade ? 'cascade_revoked' : 'revoked',

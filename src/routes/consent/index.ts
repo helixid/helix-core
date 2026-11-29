@@ -11,24 +11,25 @@
 // limitations under the License.
 
 /**
- * The consent routes of KYA-OS story L3-H. Registered at the root:
+ * The user consent routes. Registered at the root:
  *
  * - `POST /v1/consent/requests` `{request}`: a service's signed consent
  *   request (typ `helix-consent-request+jwt`); 201 `{id, authorizationUrl,
  *   resultUrl, expiresAt, status}`.
  * - `GET /v1/consent/requests/:id`: `{id, status, expiresAt, consentId?,
- *   hop?, windowUntil?}`; the signed root hop once the user approved.
- * - `POST /v1/consent/renewals` `{request}`: the agent's signed renewal
- *   (typ `helix-consent-renewal+jwt`); 200 `{consentId, hop, windowUntil}`.
+ *   hop?}`; the grant the user signed once approved (`consentId` is its id).
+ * - `POST /v1/consent/grants` `{request}`: the agent's signed lookup (typ
+ *   `helix-consent-lookup+jwt`, naming a `requestId`, or `serviceDid` and
+ *   `serviceUserId`); 200 `{grants}`: the live grants that user gave it.
  * - `POST /v1/consent/withdrawals` `{request}`: the service's signed
  *   withdrawal (typ `helix-consent-withdrawal+jwt`); 200 `{consentId,
- *   withdrawn, userDid, revoked}`.
+ *   userDid, revoked}`.
  * - `POST /v1/consent/keys/shred` (admin key): runs the
  *   `shredExpiredUserKeys` job now; 200 `{shredded}`.
  * - `GET /consent/:id`: the consent page (HTML), which sets the page session.
  * - `POST /consent/:id/approve` and `/deny` (form posts from that page only:
- *   the page-session cookie and form token must match). Nothing else can
- *   make Helix sign as a user.
+ *   the page-session cookie and form token must match; `approve` also names
+ *   how long, `duration`). Nothing else can make Helix sign as a user.
  */
 
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
@@ -97,9 +98,9 @@ const consentRoutes: FastifyPluginAsync<ConsentRouteOptions> = async (fastify, o
     return reply.header('cache-control', 'no-store').send(await consent.result(id));
   });
 
-  fastify.post('/v1/consent/renewals', { schema: { body: SIGNED_BODY } }, async (request, reply) => {
+  fastify.post('/v1/consent/grants', { schema: { body: SIGNED_BODY } }, async (request, reply) => {
     const body = request.body as { request: string };
-    return reply.send(await consent.renewHop(body.request, request.id));
+    return reply.header('cache-control', 'no-store').send(await consent.findGrants(body.request));
   });
 
   fastify.post('/v1/consent/withdrawals', { schema: { body: SIGNED_BODY } }, async (request, reply) => {
@@ -121,11 +122,11 @@ const consentRoutes: FastifyPluginAsync<ConsentRouteOptions> = async (fastify, o
     if (error instanceof HelixError) return outcome(reply, error.httpStatus, 'Consent not given', error.message, `consent-error-${error.code}`);
     throw error;
   };
-  const sessionOf = (request: FastifyRequest): { cookieToken: unknown; formToken: unknown; grantDigest: unknown } => {
+  const sessionOf = (request: FastifyRequest): { cookieToken: unknown; formToken: unknown; grantDigest: unknown; duration: unknown } => {
     // Only the page's own form post carries a click; any other body carries no form token.
     const isForm = String(request.headers['content-type'] ?? '').startsWith('application/x-www-form-urlencoded');
     const form = (isForm ? (request.body ?? {}) : {}) as Record<string, unknown>;
-    return { cookieToken: readCookie(request.headers.cookie, CONSENT_PAGE_COOKIE), formToken: form['pageToken'], grantDigest: form['grantDigest'] };
+    return { cookieToken: readCookie(request.headers.cookie, CONSENT_PAGE_COOKIE), formToken: form['pageToken'], grantDigest: form['grantDigest'], duration: form['duration'] };
   };
   const back = (reply: FastifyReply, returnUrl: string | null, id: string, result: 'approved' | 'denied'): FastifyReply | undefined => {
     if (returnUrl === null) return undefined;

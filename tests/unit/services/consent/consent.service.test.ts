@@ -14,7 +14,7 @@ import type { DidResolver } from '../../../../src/core/credentials/index.js';
 import { readUnsignedGrant } from '../../../../src/services/consent/consent.service.js';
 import { CONSENT_REQUEST_TYP, signRequest } from '../../../../src/services/consent/signed-request.js';
 import { serviceUserRefOf } from '../../../../src/services/consent/user-key.service.js';
-import { AGENT, API, OTHER_AGENT, OTHER_SERVICE, STRANGER_SERVICE, SERVICE, consentWorld } from './harness.js';
+import { AGENT, API, HELIX, OTHER_AGENT, OTHER_SERVICE, STRANGER_SERVICE, SERVICE, consentWorld } from './harness.js';
 
 /** did:key alone: no lookup, no hosting. */
 const didKeyOnly = (async (did: string) => {
@@ -44,13 +44,15 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
     expect(publicKeyFromDidKey(hop.issuer)).toBeDefined();
     expect(hop.proof.verificationMethod).toBe(`${hop.issuer}#${hop.issuer.slice('did:key:'.length)}`);
     expect(hop.credentialSubject).toMatchObject({ invoker: AGENT.did, invocationTarget: SERVICE.did, parentCapability: SERVICE.did, allowedAction: ['orders:read'] });
+    // The first link says who the chain acts on behalf of: the user, who issued it.
+    expect(hop.credentialSubject).toMatchObject({ onBehalfOf: hop.issuer, issuerType: 'user' });
     expect(await verifyDelegationHop(hop, didKeyOnly)).toMatchObject({ ok: true, issuer: hop.issuer, invoker: AGENT.did });
     expect(evaluateDelegationChain([hop]).ok).toBe(true);
     // On the user's own list, signed by the user's own key.
     expect(await world.bitOf(hop)).toEqual({ issuer: hop.issuer, bit: false });
-    const consent = (await world.repo.findConsent(approved.consentId))!;
-    expect(consent).toMatchObject({ userDid: hop.issuer, consentType: 'user-signed', agentDid: AGENT.did, serviceDid: SERVICE.did, latestHopId: hop.id });
-    expect(consent.serviceUserRef).toBe(serviceUserRefOf(SERVICE.did, 'user-1'));
+    // Nothing is kept about the consent but the grant: its id is the consent's, and the request row names it.
+    expect(approved.consentId).toBe(hop.id);
+    expect(await world.repo.findRequest(created.id)).toMatchObject({ status: 'approved', consentId: hop.id, agentDid: AGENT.did, serviceDid: SERVICE.did, serviceUserRef: serviceUserRefOf(SERVICE.did, 'user-1'), hopLifetimeSeconds: null });
     expect(JSON.stringify(await world.repo.findRequest(created.id))).not.toContain('user-1');
     // Audit: requested, the user's key generated, the hop issued by the user, approved by the user at the service.
     expect(world.audit.eventTypes).toEqual(expect.arrayContaining(['consent.requested', 'configuration.changed', 'delegation.issued', 'consent.approved']));
@@ -63,7 +65,7 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
       responsibleParty: { did: hop.issuer },
       resource: { did: SERVICE.did },
       authorization: { delegationRef: hop.id },
-      details: { consentRef: approved.consentId },
+      details: { consentRef: created.id },
     });
     const vc = await world.vcRepo.findByVcId(hop.id);
     expect(vc).toMatchObject({ issuerDid: hop.issuer, userDid: hop.issuer, subjectDid: AGENT.did });
@@ -75,8 +77,6 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
     (grant['credentialSubject'] as Record<string, unknown>)['caveats'] = [{ type: 'MaxAmount', limit: '100', currency: 'EUR' }];
     const { approved } = await world.consentTo({ grant });
     expect(approved.hop.credentialSubject.caveats).toEqual([{ type: 'MaxAmount', limit: '100', currency: 'EUR' }]);
-    const renewed = await world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r');
-    expect(renewed.hop.credentialSubject.caveats).toEqual([{ type: 'MaxAmount', limit: '100', currency: 'EUR' }]);
   });
 
   it('reuses the key within a cycle, and keeps services and users apart', async () => {
@@ -90,13 +90,39 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
     expect(otherUser.approved.hop.issuer).not.toBe(first.approved.hop.issuer);
   });
 
-  it('caps each hop at its lifetime inside the window, and the page shows the window', async () => {
+  it('offers the durations that end before the service\'s own, and signs one grant valid exactly as long as chosen', async () => {
     const world = consentWorld();
-    const { approved, page } = await world.consentTo({ hopLifetimeSeconds: 60 });
-    expect(Date.parse(approved.hop.validUntil)).toBe(world.now() + 60_000);
-    expect(page.request.windowUntil.toISOString()).toBe(page.request.grant.validUntil);
+    // The service asks for a day: 5 minutes and an hour end before that; a day itself is "until the service's date".
+    const { approved, page } = await world.consentTo({}, SERVICE.signer, 'once');
+    expect(page.durations.map((choice) => choice.value)).toEqual(['once', '1h', 'window']);
+    expect(page.durations.map((choice) => choice.validUntil)).toEqual([world.now() + 300_000, world.now() + 3_600_000, page.request.windowUntil.getTime()]);
+    expect(page.durations.at(-1)!.label).toBe(`Until ${page.request.grant.validUntil}`);
+    expect(Date.parse(approved.hop.validUntil)).toBe(world.now() + 300_000);
+    expect(Date.parse((await world.consentTo({}, SERVICE.signer, '1h')).approved.hop.validUntil)).toBe(world.now() + 3_600_000);
+    expect((await world.consentTo({}, SERVICE.signer, 'window')).approved.hop.validUntil).toBe(page.request.grant.validUntil);
+    // A longer choice than the service asks for is not offered; sent anyway, it stops at the service's date.
+    expect(Date.parse((await world.consentTo({}, SERVICE.signer, '30d')).approved.hop.validUntil)).toBe(page.request.windowUntil.getTime());
+    const month = await world.consentTo({ grant: world.grant({ windowSeconds: 40 * 86400 }) }, SERVICE.signer, '7d');
+    expect(month.page.durations.map((choice) => choice.value)).toEqual(['once', '1h', '1d', '7d', '30d', 'window']);
+    expect(Date.parse(month.approved.hop.validUntil)).toBe(world.now() + 7 * 86_400_000);
+    const brief = await world.consentTo({ grant: world.grant({ windowSeconds: 120 }) }, SERVICE.signer, 'once');
+    expect(brief.page.durations.map((choice) => choice.value)).toEqual(['window']);
+    expect(Date.parse(brief.approved.hop.validUntil)).toBe(world.now() + 120_000);
     expect(page.serviceName).toBe('Shop');
     expect(page.agentName).toBe(AGENT.did);
+  });
+
+  it('signs nothing until the user has chosen how long', async () => {
+    const world = consentWorld();
+    const created = await world.consent.createRequest(await world.requestJws({}), 'r');
+    const page = await world.consent.openPage(created.id);
+    const click = { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest };
+    for (const duration of [undefined, '', 'forever', 3600, ['1h']]) {
+      expect((await refusal(world.consent.approve(created.id, { ...click, duration }, 'r'))).code).toBe(ErrorCode.CONSENT_DURATION_INVALID);
+    }
+    expect((await world.repo.findRequest(created.id))!.status).toBe('pending');
+    expect(world.audit.ofType('delegation.issued')).toHaveLength(0);
+    await world.consent.approve(created.id, { ...click, duration: '1h' }, 'r');
   });
 
   it('brands the page from display, else the known service name, else the DID', async () => {
@@ -112,15 +138,29 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
     const created = await world.consent.createRequest(await world.requestJws({}), 'r');
     expect(await world.consent.result(created.id)).toEqual({ id: created.id, status: 'pending', expiresAt: created.expiresAt });
     const page = await world.consent.openPage(created.id);
-    const approved = await world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest }, 'r');
+    const approved = await world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration: 'window' }, 'r');
     const result = await world.consent.result(created.id);
-    expect(result).toMatchObject({ status: 'approved', consentId: approved.consentId, hop: { id: approved.hop.id } });
-    expect(result.windowUntil).toBeGreaterThan(Math.floor(world.now() / 1000));
+    expect(result).toEqual({ id: created.id, status: 'approved', expiresAt: created.expiresAt, consentId: approved.hop.id, hop: approved.hop });
+    // Approved, the grant not yet stored (the click is still signing): the agent keeps waiting.
+    const repo = world.repo as unknown as { driver: { requests: Map<string, { consentId: string | null }> } };
+    repo.driver.requests.get(created.id)!.consentId = null;
+    expect((await world.consent.result(created.id)).status).toBe('pending');
+    repo.driver.requests.get(created.id)!.consentId = 'urn:zcap:gone';
+    expect(await world.consent.result(created.id)).toEqual({ id: created.id, status: 'approved', expiresAt: created.expiresAt, consentId: 'urn:zcap:gone' });
     const late = await world.consent.createRequest(await world.requestJws({}), 'r');
     world.advance(601);
     expect((await world.consent.result(late.id)).status).toBe('expired');
     expect((await refusal(world.consent.openPage(late.id))).code).toBe(ErrorCode.CONSENT_REQUEST_CLOSED);
     expect((await refusal(world.consent.result('nope'))).code).toBe(ErrorCode.CONSENT_REQUEST_NOT_FOUND);
+    // A request is kept one more lifetime after it expires, then the next request clears it away, whatever its state.
+    await world.consent.createRequest(await world.requestJws({}), 'r');
+    expect((await world.consent.result(late.id)).status).toBe('expired');
+    world.advance(600);
+    await world.consent.createRequest(await world.requestJws({}), 'r');
+    expect((await refusal(world.consent.result(late.id))).code).toBe(ErrorCode.CONSENT_REQUEST_NOT_FOUND);
+    expect((await refusal(world.consent.result(created.id))).code).toBe(ErrorCode.CONSENT_REQUEST_NOT_FOUND);
+    // The grant itself is untouched: it is what the agent reads back.
+    expect((await world.vcRepo.findByVcId(approved.hop.id))?.revokedAt ?? null).toBeNull();
   });
 });
 
@@ -140,16 +180,16 @@ describe('Helix never signs without the click (point 3)', () => {
     const created = await world.consent.createRequest(await world.requestJws({}), 'r');
     const digest = hashJson((await world.repo.findRequest(created.id))!.grant);
     // Never opened: no session at all.
-    expect((await refusal(world.consent.approve(created.id, { cookieToken: 'x', formToken: 'x', grantDigest: digest }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
+    expect((await refusal(world.consent.approve(created.id, { cookieToken: 'x', formToken: 'x', grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
     const page = await world.consent.openPage(created.id);
-    expect((await refusal(world.consent.approve(created.id, { cookieToken: undefined, formToken: page.pageToken, grantDigest: digest }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
-    expect((await refusal(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: 'other', grantDigest: digest }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
+    expect((await refusal(world.consent.approve(created.id, { cookieToken: undefined, formToken: page.pageToken, grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
+    expect((await refusal(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: 'other', grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
     const reopened = await world.consent.openPage(created.id);
-    expect((await refusal(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: digest }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
-    await world.consent.approve(created.id, { cookieToken: reopened.pageToken, formToken: reopened.pageToken, grantDigest: digest }, 'r');
+    expect((await refusal(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
+    await world.consent.approve(created.id, { cookieToken: reopened.pageToken, formToken: reopened.pageToken, grantDigest: digest, duration: 'window' }, 'r');
     expect(world.audit.ofType('consent.approved')).toHaveLength(1);
     // A second click on the same request signs nothing more.
-    expect((await refusal(world.consent.approve(created.id, { cookieToken: reopened.pageToken, formToken: reopened.pageToken, grantDigest: digest }, 'r'))).code).toBe(ErrorCode.CONSENT_REQUEST_CLOSED);
+    expect((await refusal(world.consent.approve(created.id, { cookieToken: reopened.pageToken, formToken: reopened.pageToken, grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_REQUEST_CLOSED);
   });
 
   it('refuses a grant altered between the screen and the click', async () => {
@@ -158,7 +198,7 @@ describe('Helix never signs without the click (point 3)', () => {
     const page = await world.consent.openPage(created.id);
     const shown = page.request.grantDigest;
     const wider = hashJson({ ...page.request.grant, allowedAction: ['orders:read', 'orders:write'] });
-    const click = { cookieToken: page.pageToken, formToken: page.pageToken };
+    const click = { cookieToken: page.pageToken, formToken: page.pageToken, duration: 'window' };
     expect((await refusal(world.consent.approve(created.id, { ...click, grantDigest: wider }, 'r'))).code).toBe(ErrorCode.CONSENT_GRANT_ALTERED);
     // The stored grant changed under the page (anyone writing the row): its digest no longer matches.
     const repo = world.repo as unknown as { driver: { requests: Map<string, { grant: { allowedAction: string[] } }> } };
@@ -186,11 +226,11 @@ describe('Helix never signs without the click (point 3)', () => {
     world.credentials.issueUserRootHop = async () => {
       throw new Error('store down');
     };
-    await expect(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest }, 'r')).rejects.toThrow('store down');
+    await expect(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration: 'window' }, 'r')).rejects.toThrow('store down');
     expect((await world.repo.findRequest(created.id))!.status).toBe('pending');
     world.credentials.issueUserRootHop = issue;
     const reopened = await world.consent.openPage(created.id);
-    await world.consent.approve(created.id, { cookieToken: reopened.pageToken, formToken: reopened.pageToken, grantDigest: reopened.request.grantDigest }, 'r');
+    await world.consent.approve(created.id, { cookieToken: reopened.pageToken, formToken: reopened.pageToken, grantDigest: reopened.request.grantDigest, duration: 'window' }, 'r');
   });
 
   it('starts a new cycle when the job shredded the key between lookup and signing', async () => {
@@ -256,7 +296,7 @@ describe('the service submits an unsigned grant for itself (points 2, 3)', () =>
     const body = { serviceUserId: 'user-1', grant: world.grant() };
     const wrongTyp = await signRequest(body, SERVICE.signer, 'kya-os-revocation+jwt', `${API}/v1/consent/requests`, world.now());
     expect((await refusal(world.consent.createRequest(wrongTyp, 'r'))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
-    const wrongAud = await signRequest(body, SERVICE.signer, CONSENT_REQUEST_TYP, `${API}/v1/consent/renewals`, world.now());
+    const wrongAud = await signRequest(body, SERVICE.signer, CONSENT_REQUEST_TYP, `${API}/v1/consent/grants`, world.now());
     expect((await refusal(world.consent.createRequest(wrongAud, 'r'))).message).toMatch(/aud/);
     const old = await signRequest(body, SERVICE.signer, CONSENT_REQUEST_TYP, `${API}/v1/consent/requests`, world.now() - 600_000);
     expect((await refusal(world.consent.createRequest(old, 'r'))).message).toMatch(/iat/);
@@ -275,7 +315,6 @@ describe('the service submits an unsigned grant for itself (points 2, 3)', () =>
     const world = consentWorld({ consent: { maxWindowSeconds: 3600 } });
     const cases: Array<[Record<string, unknown>, RegExp]> = [
       [{ serviceUserId: '' }, /serviceUserId/],
-      [{ hopLifetimeSeconds: 0 }, /hopLifetimeSeconds/],
       [{ display: 'x' }, /display/],
       [{ display: { serviceName: '' } }, /serviceName/],
       [{ display: { logoUrl: 'http://shop.example/x.png' } }, /logoUrl/],
@@ -326,116 +365,102 @@ describe('the service submits an unsigned grant for itself (points 2, 3)', () =>
   });
 });
 
-describe('renewal inside the consented window, without a click (point 8, added points)', () => {
-  it('renews with the same key, never past the window, and refuses after it', async () => {
+describe('the agent reads its grants back (nothing to keep in a file)', () => {
+  it('returns the live grants this user gave the signing agent at the service, newest first', async () => {
     const world = consentWorld();
-    const { approved } = await world.consentTo({ hopLifetimeSeconds: 60, grant: world.grant({ windowSeconds: 100 }) });
-    world.advance(50);
-    const renewed = await world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r');
-    expect(renewed.hop.issuer).toBe(approved.hop.issuer);
-    expect(renewed.hop.id).not.toBe(approved.hop.id);
-    // now + 60 s would pass the window's end (start + 100 s): the hop stops at the window.
-    expect(renewed.hop.validUntil).toBe((await world.repo.findConsent(approved.consentId))!.windowUntil.toISOString());
-    expect(await verifyDelegationHop(renewed.hop, didKeyOnly)).toMatchObject({ ok: true });
-    const consent = (await world.repo.findConsent(approved.consentId))!;
-    expect(consent.latestHopId).toBe(renewed.hop.id);
-    expect(world.audit.ofType('delegation.issued').at(-1)!.details).toMatchObject({ parentRef: approved.hop.id });
-    expect(world.audit.ofType('delegation.issued').at(-1)!.action.name).toBe('renewed');
-    // A late renewal of an earlier hop does not move lastHopUntil back.
-    await world.repo.updateConsent(approved.consentId, { lastHopUntil: new Date(world.now() + 10_000_000) });
-    await world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r');
-    expect((await world.repo.findConsent(approved.consentId))!.lastHopUntil.getTime()).toBe(world.now() + 10_000_000);
-    world.advance(60);
-    const ended = await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r'));
-    expect(ended.code).toBe(ErrorCode.CONSENT_WINDOW_ENDED);
+    const lookup = (body: Record<string, unknown> = { serviceDid: SERVICE.did, serviceUserId: 'user-1' }, signer = AGENT.signer) => world.lookupJws(body, signer).then((jws) => world.consent.findGrants(jws));
+    expect(await lookup()).toEqual({ grants: [] });
+    const first = await world.consentTo({}, SERVICE.signer, '1h');
+    world.advance(1);
+    const second = await world.consentTo({ grant: world.grant({ scopes: ['orders:read', 'orders:write'] }) }, SERVICE.signer, 'once');
+    await world.consentTo({ serviceUserId: 'user-2' });
+    await world.consentTo({ grant: world.grant({ agent: OTHER_AGENT.did }) });
+    await world.consentTo({ grant: world.grant({ service: OTHER_SERVICE.did }) }, OTHER_SERVICE.signer);
+    expect((await lookup()).grants).toEqual([second.approved.hop, first.approved.hop]);
+    // Another agent reads only its own; an agent with no grant from this user reads none.
+    expect((await lookup(undefined, OTHER_AGENT.signer)).grants.map((grant) => grant.credentialSubject.invoker)).toEqual([OTHER_AGENT.did]);
+    expect(await lookup({ serviceDid: SERVICE.did, serviceUserId: 'user-3' })).toEqual({ grants: [] });
+    // A grant that ended, or that the user withdrew, is not returned.
+    world.advance(301);
+    expect((await lookup()).grants).toEqual([first.approved.hop]);
+    await world.consent.withdrawConsent(await world.withdrawalJws({ consentId: first.approved.consentId }), 'r');
+    expect(await lookup()).toEqual({ grants: [] });
   });
 
-  it('narrows on request; wider scopes are step_up_required', async () => {
+  it('by the consent request a service just made: the grants that already cover what it asks', async () => {
     const world = consentWorld();
     const { approved } = await world.consentTo({ grant: world.grant({ scopes: ['orders:read', 'orders:write'] }) });
-    const narrower = await world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId, allowedAction: ['orders:read'] }), 'r');
-    expect(narrower.hop.credentialSubject.allowedAction).toEqual(['orders:read']);
-    const wider = await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId, allowedAction: ['orders:read', 'payments:write'] }), 'r'));
-    expect(wider.code).toBe(ErrorCode.CONSENT_STEP_UP_REQUIRED);
-    expect(wider.message).toMatch(/^step_up_required/);
-    expect(wider.details).toEqual({ error: 'step_up_required', scopes: ['payments:write'] });
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId, allowedAction: [] }), 'r'))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
+    const lookup = (requestId: unknown, signer = AGENT.signer) => world.lookupJws({ requestId }, signer).then((jws) => world.consent.findGrants(jws));
+    const covered = await world.consent.createRequest(await world.requestJws({ grant: world.grant({ scopes: ['orders:read'] }) }), 'r');
+    expect((await lookup(covered.id)).grants).toEqual([approved.hop]);
+    const wider = await world.consent.createRequest(await world.requestJws({ grant: world.grant({ scopes: ['orders:read', 'payments:write'] }) }), 'r');
+    expect(await lookup(wider.id)).toEqual({ grants: [] });
+    const otherUser = await world.consent.createRequest(await world.requestJws({ serviceUserId: 'user-2' }), 'r');
+    expect(await lookup(otherUser.id)).toEqual({ grants: [] });
+    expect((await refusal(lookup(covered.id, OTHER_AGENT.signer))).httpStatus).toBe(403);
+    expect((await refusal(lookup('nope'))).code).toBe(ErrorCode.CONSENT_REQUEST_NOT_FOUND);
+    expect((await refusal(lookup(''))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
+    expect((await refusal(lookup(7))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
   });
 
-  it('only the agent the consent names may renew', async () => {
+  it('checks the lookup: signed by the agent for this route, naming the service and its user', async () => {
     const world = consentWorld();
-    const { approved } = await world.consentTo();
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }, OTHER_AGENT.signer), 'r'))).httpStatus).toBe(403);
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }, SERVICE.signer), 'r'))).httpStatus).toBe(403);
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({ consentId: 'urn:uuid:none' }), 'r'))).code).toBe(ErrorCode.CONSENT_NOT_FOUND);
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({}), 'r'))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
-  });
-
-  it('refuses renewal once the key is gone or the request record is missing', async () => {
-    const world = consentWorld();
-    const { approved } = await world.consentTo();
-    const repo = world.repo as unknown as { driver: { requests: Map<string, unknown> } };
-    const [requestId] = [...repo.driver.requests.keys()];
-    const request = repo.driver.requests.get(requestId!);
-    repo.driver.requests.delete(requestId!);
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r'))).code).toBe(ErrorCode.CONSENT_NOT_FOUND);
-    repo.driver.requests.set(requestId!, request);
-    await world.repo.markUserKeyShredded(approved.hop.issuer, new Date());
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r'))).code).toBe(ErrorCode.USER_KEY_NOT_SIGNABLE);
+    const find = (jws: Promise<string>) => jws.then((signed) => world.consent.findGrants(signed));
+    expect((await refusal(find(world.lookupJws({ serviceUserId: 'user-1' })))).message).toMatch(/serviceDid/);
+    expect((await refusal(find(world.lookupJws({ serviceDid: 'shop', serviceUserId: 'user-1' })))).message).toMatch(/serviceDid/);
+    expect((await refusal(find(world.lookupJws({ serviceDid: SERVICE.did })))).message).toMatch(/serviceUserId/);
+    expect((await refusal(find(world.lookupJws({ serviceDid: SERVICE.did, serviceUserId: '' })))).message).toMatch(/serviceUserId/);
+    expect((await refusal(find(world.requestJws({})))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
+    expect((await refusal(find(world.withdrawalJws({ serviceDid: SERVICE.did, serviceUserId: 'user-1' }, AGENT.signer)))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
   });
 });
 
-describe('withdrawal (point 5, added points)', () => {
-  it('revokes every live hop with a revocation signed under the user key, and stops renewal', async () => {
-    const world = consentWorld();
-    const { approved } = await world.consentTo({ hopLifetimeSeconds: 600 });
-    const renewed = await world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r');
-    const sibling = await world.consentTo({ grant: world.grant({ scopes: ['orders:write'] }) });
-    const elsewhere = await world.consentTo({ grant: world.grant({ agent: OTHER_AGENT.did }) });
-    const withdrawn = await world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'r');
-    expect(withdrawn.userDid).toBe(approved.hop.issuer);
-    expect(withdrawn.withdrawn.sort()).toEqual([approved.consentId, sibling.approved.consentId].sort());
-    expect(withdrawn.revoked.sort()).toEqual([approved.hop.id, renewed.hop.id, sibling.approved.hop.id].sort());
-    for (const hop of [approved.hop, renewed.hop]) expect(await world.bitOf(hop)).toEqual({ issuer: approved.hop.issuer, bit: true });
-    expect(await world.bitOf(elsewhere.approved.hop)).toEqual({ issuer: approved.hop.issuer, bit: false });
-    const revokedEvents = world.audit.ofType('delegation.revoked');
-    expect(revokedEvents.length).toBeGreaterThanOrEqual(3);
-    expect(revokedEvents.every((event) => event.actor?.kind === 'public_did' && (event.actor as { did: string }).did === approved.hop.issuer)).toBe(true);
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r'))).code).toBe(ErrorCode.CONSENT_WITHDRAWN);
-    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'r'))).code).toBe(ErrorCode.CONSENT_WITHDRAWN);
-    // The other agent's consent keeps renewing.
-    await world.consent.renewHop(await world.renewalJws({ consentId: elsewhere.approved.consentId }, OTHER_AGENT.signer), 'r');
-  });
-
-  it('only the service the consent was given at may withdraw; expired hops need no revocation', async () => {
-    const world = consentWorld();
-    const { approved } = await world.consentTo({ hopLifetimeSeconds: 1 });
-    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }, OTHER_SERVICE.signer), 'r'))).httpStatus).toBe(403);
-    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }, AGENT.signer), 'r'))).httpStatus).toBe(403);
-    await new Promise((resolve) => setTimeout(resolve, 1100));
-    const withdrawn = await world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'r');
-    expect(withdrawn.revoked).toEqual([]);
-  });
-
-  it('the host withdraws a consent by id (no service request): hops revoked under the user key, renewals stop; listed by agent until then', async () => {
+describe('withdrawal', () => {
+  it('revokes the grant with a revocation signed under the user key, and says why in the audit trail', async () => {
     const world = consentWorld();
     const { approved } = await world.consentTo();
-    const elsewhere = await world.consentTo({ grant: world.grant({ agent: OTHER_AGENT.did }) });
-    expect((await world.consent.openConsentsForAgent(AGENT.did)).map((consent) => consent.id)).toEqual([approved.consentId]);
-    const withdrawn = await world.consent.withdrawConsentById(approved.consentId, 'r');
-    expect(withdrawn?.withdrawn).toEqual([approved.consentId]);
-    expect(withdrawn?.revoked).toEqual([approved.hop.id]);
+    const sibling = await world.consentTo({ grant: world.grant({ scopes: ['orders:write'] }) });
+    const withdrawn = await world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'req-withdraw');
+    expect(withdrawn).toEqual({ consentId: approved.hop.id, userDid: approved.hop.issuer, revoked: [approved.hop.id] });
     expect(await world.bitOf(approved.hop)).toEqual({ issuer: approved.hop.issuer, bit: true });
-    expect(await world.consent.openConsentsForAgent(AGENT.did)).toEqual([]);
-    expect((await world.consent.openConsentsForAgent(OTHER_AGENT.did)).map((consent) => consent.id)).toEqual([elsewhere.approved.consentId]);
+    // Another grant the same user gave the same agent is its own consent: it stays.
+    expect(await world.bitOf(sibling.approved.hop)).toEqual({ issuer: approved.hop.issuer, bit: false });
+    const [event] = world.audit.ofType('delegation.revoked');
+    expect(event).toMatchObject({ correlationId: 'req-withdraw', actor: { did: approved.hop.issuer }, resource: { did: AGENT.did }, reason: { code: 'consent_withdrawn' }, details: { delegationRef: approved.hop.id } });
+    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'r'))).code).toBe(ErrorCode.CONSENT_WITHDRAWN);
+  });
+
+  it('only the service the consent was given at may withdraw it, and only a grant a user signed', async () => {
+    const world = consentWorld();
+    const { approved } = await world.consentTo();
+    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }, OTHER_SERVICE.signer), 'r'))).httpStatus).toBe(403);
+    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }, AGENT.signer), 'r'))).httpStatus).toBe(403);
+    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: 'urn:zcap:none' }), 'r'))).code).toBe(ErrorCode.CONSENT_NOT_FOUND);
+    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({}), 'r'))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
+    // A first link somebody else signed is not a consent.
+    const owned = await world.credentials.issueRootHop({ issuer: HELIX.did, invoker: AGENT.did, invocationTarget: SERVICE.did, allowedAction: ['orders:read'] }, 'r');
+    expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: owned.id }), 'r'))).code).toBe(ErrorCode.CONSENT_NOT_FOUND);
+    expect(await world.bitOf(approved.hop)).toMatchObject({ bit: false });
+  });
+
+  it('the host withdraws a consent by its id (no service request)', async () => {
+    const world = consentWorld();
+    const { approved } = await world.consentTo();
+    expect(await world.consent.withdrawConsentById(approved.consentId, 'r')).toEqual({ consentId: approved.hop.id, userDid: approved.hop.issuer, revoked: [approved.hop.id] });
+    expect(await world.bitOf(approved.hop)).toEqual({ issuer: approved.hop.issuer, bit: true });
     expect(await world.consent.withdrawConsentById(approved.consentId, 'r')).toBeNull();
-    expect((await refusal(world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r'))).code).toBe(ErrorCode.CONSENT_WITHDRAWN);
     expect((await refusal(world.consent.withdrawConsentById('nope', 'r'))).code).toBe(ErrorCode.CONSENT_NOT_FOUND);
   });
 
-  it('cannot revoke once the key is gone', async () => {
+  it('cannot revoke once the key is gone, and passes on any other failure to revoke', async () => {
     const world = consentWorld();
     const { approved } = await world.consentTo();
+    const revoke = world.revocations.revoke.bind(world.revocations);
+    world.revocations.revoke = async () => {
+      throw new Error('status list down');
+    };
+    await expect(world.consent.withdrawConsentById(approved.consentId, 'r')).rejects.toThrow('status list down');
+    world.revocations.revoke = revoke;
     await world.repo.markUserKeyShredded(approved.hop.issuer, new Date());
     expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'r'))).code).toBe(ErrorCode.USER_KEY_NOT_SIGNABLE);
   });

@@ -31,10 +31,10 @@ describe('actsOnUserConsent', () => {
     expect(consents.findUserKey).toHaveBeenCalledWith('did:key:z6MkOwnerKeyNotAUserKey');
   });
 
-  it('a root hop given directly counts its issuer once, whatever the number of hops', async () => {
+  it('grants given directly count their issuer once, whatever their number', async () => {
     const world = consentWorld();
     const { approved } = await world.consentTo();
-    await world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r');
+    await world.consentTo({ grant: world.grant({ scopes: ['orders:write'] }) });
     expect(await world.credentials.rootIssuersOfHopsTo(AGENT.did)).toEqual([approved.hop.issuer]);
   });
 

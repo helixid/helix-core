@@ -103,6 +103,16 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
     expect(audit.ofType('delegation.issued').at(-1)).toMatchObject({ correlationId: 'rot', action: { name: 'reissued' }, details: { delegationRef: hop.id } });
   });
 
+  it('a link under another names who the chain acts on behalf of, and a reissue keeps it', async () => {
+    const { child, bound } = await hopsBeforeRotation();
+    // The parent here names no one (an older link), so the chain acts on behalf of whoever issued it.
+    expect(child.credentialSubject).toMatchObject({ onBehalfOf: helixDid, issuerType: 'agent' });
+    const result = await service.reissueHopsForKid({ did: delegateDid, oldKid: `${delegateDid}#key-1`, newKid: `${delegateDid}#key-2`, requestId: 'rot', bound });
+    const fresh = (await vcRepo.findByVcId(result.reissuedHops![child.id]!))!.vcJson as SignedDelegationHop;
+    expect(fresh.id).not.toBe(child.id);
+    expect(fresh.credentialSubject).toMatchObject({ invoker: delegateDid, onBehalfOf: helixDid, issuerType: 'agent' });
+  });
+
   it('reports a hop whose issuer holds its own key, for its SDK to reissue', async () => {
     const { leaf, bound } = await hopsBeforeRotation();
     vi.spyOn(service, 'signerFor').mockRejectedValue(new Error('No key held'));

@@ -54,25 +54,41 @@ describe('consent routes', () => {
     expect(page.body).toContain('<code>orders:read</code>');
     expect(page.body).toContain(escapeHtml(AGENT.did));
     expect(page.body).not.toContain('<script');
+    // The user chooses how long: one radio per choice, none ticked for them, all inside the Allow form.
+    expect([...page.body.matchAll(/name="duration" value="([^"]+)" required data-testid="consent-duration-\1"/g)].map((match) => match[1])).toEqual(['once', '1h', 'window']);
+    expect(page.body).not.toContain('checked');
+    expect(page.body).toMatch(/<form method="post" id="consent-approve-form"[^>]*>.*name="duration".*<\/form><form method="post" id="consent-deny-form"/s);
+    expect(page.body).toContain('<button type="submit" form="consent-approve-form" class="approve" data-testid="consent-approve">Allow</button>');
+    expect(page.body).toContain('<button type="submit" form="consent-deny-form" class="deny" data-testid="consent-deny">Decline</button>');
     const pending = await server.inject({ method: 'GET', url: `/v1/consent/requests/${id}` });
     expect(pending.json()).toMatchObject({ status: 'pending' });
-    const approved = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: { ...FORM, cookie }, payload: form({ pageToken: token, grantDigest: digest }) });
+    // Allow without a choice signs nothing; the page says so and the request stays open.
+    const unchosen = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: { ...FORM, cookie }, payload: form({ pageToken: token, grantDigest: digest }) });
+    expect(unchosen.statusCode).toBe(400);
+    expect(unchosen.body).toContain('consent-error-CONSENT_DURATION_INVALID');
+    const approved = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: { ...FORM, cookie }, payload: form({ pageToken: token, grantDigest: digest, duration: '1h' }) });
     expect(approved.statusCode).toBe(200);
     expect(approved.body).toContain('data-testid="consent-approved"');
     const result = await server.inject({ method: 'GET', url: `/v1/consent/requests/${id}` });
     expect(result.headers['cache-control']).toBe('no-store');
-    const body = result.json() as { status: string; consentId: string; hop: { issuer: string } };
+    const body = result.json() as { status: string; consentId: string; hop: { id: string; issuer: string; validUntil: string } };
     expect(body.status).toBe('approved');
     expect(body.hop.issuer).toMatch(/^did:key:/);
-    const renewal = await server.inject({ method: 'POST', url: '/v1/consent/renewals', payload: { request: await world.renewalJws({ consentId: body.consentId }) } });
-    expect(renewal.statusCode).toBe(200);
-    expect(renewal.json().hop.issuer).toBe(body.hop.issuer);
+    expect(body.consentId).toBe(body.hop.id);
+    expect(Date.parse(body.hop.validUntil)).toBe(world.now() + 3_600_000);
+    // The agent reads the grant back, signed by itself; nobody renews anything.
+    const lookup = await server.inject({ method: 'POST', url: '/v1/consent/grants', payload: { request: await world.lookupJws({ serviceDid: SERVICE.did, serviceUserId: 'user-1' }) } });
+    expect(lookup.statusCode).toBe(200);
+    expect(lookup.headers['cache-control']).toBe('no-store');
+    expect(lookup.json()).toEqual({ grants: [body.hop] });
+    expect((await server.inject({ method: 'POST', url: '/v1/consent/renewals', payload: { request: 'a.b.c' } })).statusCode).toBe(404);
     const withdrawal = await server.inject({ method: 'POST', url: '/v1/consent/withdrawals', payload: { request: await world.withdrawalJws({ consentId: body.consentId }) } });
     expect(withdrawal.statusCode).toBe(200);
-    expect(withdrawal.json().revoked).toHaveLength(2);
-    const stepUp = await server.inject({ method: 'POST', url: '/v1/consent/renewals', payload: { request: await world.renewalJws({ consentId: body.consentId }) } });
-    expect(stepUp.statusCode).toBe(403);
-    expect(stepUp.json().error.code).toBe('CONSENT_WITHDRAWN');
+    expect(withdrawal.json()).toEqual({ consentId: body.hop.id, userDid: body.hop.issuer, revoked: [body.hop.id] });
+    const again = await server.inject({ method: 'POST', url: '/v1/consent/withdrawals', payload: { request: await world.withdrawalJws({ consentId: body.consentId }) } });
+    expect(again.statusCode).toBe(409);
+    expect(again.json().error.code).toBe('CONSENT_WITHDRAWN');
+    expect((await server.inject({ method: 'POST', url: '/v1/consent/grants', payload: { request: await world.lookupJws({ serviceDid: SERVICE.did, serviceUserId: 'user-1' }) } })).json()).toEqual({ grants: [] });
   });
 
   it('signs nothing without the page session', async () => {
@@ -82,12 +98,12 @@ describe('consent routes', () => {
     const { page, cookie, token, digest } = await openPage(server, id);
     expect(page.headers['set-cookie']).toMatch(/; Secure$/);
     // An API call with no cookie (what a service or script could send).
-    const noCookie = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: FORM, payload: form({ pageToken: token, grantDigest: digest }) });
+    const noCookie = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: FORM, payload: form({ pageToken: token, grantDigest: digest, duration: '1h' }) });
     expect(noCookie.statusCode).toBe(403);
     expect(noCookie.body).toContain('consent-error-CONSENT_PAGE_SESSION_INVALID');
-    const json = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: { cookie }, payload: { pageToken: token, grantDigest: digest } });
+    const json = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: { cookie }, payload: { pageToken: token, grantDigest: digest, duration: '1h' } });
     expect(json.statusCode).toBe(403);
-    const altered = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: { ...FORM, cookie }, payload: form({ pageToken: token, grantDigest: 'sha256:00' }) });
+    const altered = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: { ...FORM, cookie }, payload: form({ pageToken: token, grantDigest: 'sha256:00', duration: '1h' }) });
     expect(altered.statusCode).toBe(409);
     expect(altered.body).toContain('consent-error-CONSENT_GRANT_ALTERED');
     expect((await server.inject({ method: 'GET', url: `/v1/consent/requests/${id}` })).json().status).toBe('pending');
@@ -101,7 +117,7 @@ describe('consent routes', () => {
       ((await server.inject({ method: 'POST', url: '/v1/consent/requests', payload: { request: await world.requestJws({ returnUrl: 'https://shop.example/back?x=1' }) } })).json() as { id: string }).id;
     const one = await make();
     const first = await openPage(server, one);
-    const approved = await server.inject({ method: 'POST', url: `/consent/${one}/approve`, headers: { ...FORM, cookie: first.cookie }, payload: form({ pageToken: first.token, grantDigest: first.digest }) });
+    const approved = await server.inject({ method: 'POST', url: `/consent/${one}/approve`, headers: { ...FORM, cookie: first.cookie }, payload: form({ pageToken: first.token, grantDigest: first.digest, duration: 'window' }) });
     expect(approved.statusCode).toBe(303);
     expect(approved.headers.location).toBe(`https://shop.example/back?x=1&consent=approved&request=${one}`);
     const two = await make();

@@ -344,6 +344,8 @@ export interface RevokeContext {
   revoker?: string | undefined;
   /** The credential the revocation was asked for, when this one is a descendant revoked by cascade. */
   cascadeFrom?: string | undefined;
+  /** Why the credential asked for is revoked, for its audit event. */
+  reason?: string | undefined;
 }
 
 /**
@@ -433,7 +435,7 @@ export class StatusListService {
     }
     for (const [position, record] of records.entries()) {
       const cascadeFrom = context.cascadeFrom ?? (position > 0 ? vcIds[0] : undefined);
-      recordAudit(this.#audit, credentialRevoked({ requestId: context.requestId, vcId: record.vcId, subjectDid: record.subjectDid, revoker: context.revoker, cascadeFrom }));
+      recordAudit(this.#audit, credentialRevoked({ requestId: context.requestId, vcId: record.vcId, subjectDid: record.subjectDid, revoker: context.revoker, cascadeFrom, reason: context.reason }));
     }
     for (const record of records) {
       try {
