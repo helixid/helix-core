@@ -110,7 +110,14 @@ export interface IssueAttestationsInput {
   agentDid: string;
   capabilities: readonly string[];
   validUntil?: Date | null;
-  /** Default: the Helix issuer. An owner signs through the SDK instead (see `registerAttestation`). */
+  /**
+   * The DID that issues the attestations: the agent's controller. Helix must
+   * hold its key. Default: the issuer of the agent's own identity credential
+   * (its controller), so Helix's own key signs an attestation only where
+   * Helix is the controller (a deployment without accounts).
+   */
+  issuerDid?: string | undefined;
+  /** An explicit Signer, over `issuerDid`. An owner signs through the SDK instead (see `registerAttestation`). */
   signer?: Signer;
 }
 
@@ -416,9 +423,27 @@ export class CredentialService implements HopReissuer {
     };
   }
 
-  /** One attestation per capability, signed by `signer` (default the Helix issuer). */
+  /**
+   * Who signs an agent's capability attestations when no Signer is given
+   * (Harish, 2026-11-28: Helix's own key signs no credential): the named
+   * issuer, else the DID that issued the agent's active identity credential
+   * (its controller: its account's DID, or the Helix issuer where there are
+   * no accounts). An agent with no identity credential here falls back to the
+   * Helix issuer, the controller of record on such a deployment.
+   */
+  private async attestationSigner(input: IssueAttestationsInput, requestId: string): Promise<Signer> {
+    if (input.signer) return input.signer;
+    let issuer = input.issuerDid;
+    if (issuer === undefined) {
+      const [identity] = await this.vcRepo.findActiveBySubjectDid(input.agentDid, IDENTITY_CREDENTIAL_TYPE);
+      issuer = identity?.issuerDid ?? undefined;
+    }
+    return issuer === undefined || issuer === this.helixSigner.did ? this.helixSigner : this.signerFor(issuer, requestId, 'attestation');
+  }
+
+  /** One attestation per capability, signed by the agent's controller (see `attestationSigner`), each on that issuer's own status list. */
   async issueAttestations(input: IssueAttestationsInput, requestId: string): Promise<SignedCapabilityAttestation[]> {
-    const signer = input.signer ?? this.helixSigner;
+    const signer = await this.attestationSigner(input, requestId);
     const issued: SignedCapabilityAttestation[] = [];
     for (const capability of input.capabilities) {
       const statusEntry = await this.statusEntry(signer.did);

@@ -139,6 +139,16 @@ describe('CredentialService', () => {
       expect(asked).toContainEqual([accountDid, 'owner', { requestId: 'req-acct', purpose: 'identity' }]);
       expect((await vcRepo.findByVcId(identity.id))!.issuerDid).toBe(accountDid);
       expect((await verifyIdentityCredential(identity, resolve)).ok).toBe(true);
+      // Its capability attestations follow it: signed by the same DID, on that DID's list, with no issuer named.
+      const [followed] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders'] }, 'req-att');
+      expect(followed!.issuer).toBe(accountDid);
+      expect(statusStore.claimStatusListEntry).toHaveBeenLastCalledWith(accountDid);
+      expect(asked).toContainEqual([accountDid, 'owner', { requestId: 'req-att', purpose: 'attestation' }]);
+      expect((await verifyCapabilityAttestation(followed, resolve, { subjectDid: childDid })).ok).toBe(true);
+      // Named explicitly, as the custody service does; an issuer whose key Helix does not hold is refused.
+      const [named] = await service.issueAttestations({ agentDid: childDid, capabilities: ['write:orders'], issuerDid: accountDid }, 'req-att2');
+      expect(named!.issuer).toBe(accountDid);
+      await expect(service.issueAttestations({ agentDid: childDid, capabilities: ['x'], issuerDid: 'did:web:someone.example' }, 'req')).rejects.toMatchObject({ code: ErrorCode.AGENT_KEY_NOT_FOUND });
       // A renewal keeps the issuer of the credential it renews.
       const renewed = await service.renewIdentity(identity.id, {}, 'req-renew');
       expect(renewed!.vc.issuer).toBe(accountDid);

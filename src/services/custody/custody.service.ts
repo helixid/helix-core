@@ -167,7 +167,8 @@ export interface CustodyCredentials {
   readonly issuerDid: string;
   /** `issuerDid`: the agent's controller, which signs the credential and lists its revocation entry. */
   issueIdentity(input: { agentDid: string; name: string; ownerDid: string; issuerDid?: string | undefined }, requestId: string): Promise<{ id: string }>;
-  issueAttestations(input: { agentDid: string; capabilities: readonly string[] }, requestId: string): Promise<readonly { id: string }[]>;
+  /** `issuerDid`: the agent's controller, which signs each attestation as it signs the identity credential. */
+  issueAttestations(input: { agentDid: string; capabilities: readonly string[]; issuerDid?: string | undefined }, requestId: string): Promise<readonly { id: string }[]>;
   /**
    * Story C-E point 5: a fresh identity credential for the same agent after a
    * key compromise, so the card's backing credential and revocation entry are
@@ -1346,7 +1347,7 @@ export class CustodyService implements CustodialKeys {
       context.requestId,
     );
     if (record.scopes && record.scopes.length > 0) {
-      await credentials.issueAttestations({ agentDid: record.did, capabilities: record.scopes }, context.requestId);
+      await credentials.issueAttestations({ agentDid: record.did, capabilities: record.scopes, issuerDid: this.controllerOf(record) }, context.requestId);
     }
     return identity.id;
   }

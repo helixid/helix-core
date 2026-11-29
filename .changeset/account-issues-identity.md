@@ -10,6 +10,10 @@ default, and the recorder answers a check.
   that DID's own status list. The custody service passes the controller: the
   account DID where accounts control agents (`accountControlsAgents`), else
   the Helix issuer (`HELIX_ISSUER_DID`).
+- **Capability attestations.** `issueAttestations` signs with the agent's
+  controller too (`issuerDid`, default the issuer of the agent's identity
+  credential), so Helix's own key signs no credential of an account's agent.
+  It keeps signing its own notices, the revocation signals.
 - **DID documents.** Every agent's DID document now names a top-level
   `controller` (it was absent without accounts): the account DID, else the
   Helix issuer.

@@ -75,6 +75,12 @@ describe("the agent's controller: its DID document's top-level controller and th
     expect((stored?.didDocument as { controller?: string }).controller).toBe(ACCOUNT);
     // The same DID issues the identity credential, so the list behind the card is the account's.
     expect(h.issued.map((entry) => entry.input)).toEqual([{ agentDid: created.did, name: 'Custodial', ownerDid: ACCOUNT, issuerDid: ACCOUNT }]);
+    // And each capability attestation: Helix's own key signs no credential of an account's agent.
+    const scoped = await h.service.createAgent({ name: 'Scoped', scopes: ['read:orders', 'write:orders'], keyCustody: 'helix', didHosting: 'helix' }, h.context({ owner: ACCOUNT }));
+    expect(h.attested.filter((entry) => entry.agentDid === scoped.did)).toEqual([
+      expect.objectContaining({ capability: 'read:orders', issuerDid: ACCOUNT }),
+      expect.objectContaining({ capability: 'write:orders', issuerDid: ACCOUNT }),
+    ]);
   });
 
   it('self custody: the document published after helix init names the account too', async () => {
@@ -141,7 +147,7 @@ describe('full custodial onboarding (point 3)', () => {
     expect(result.documents!.didDocumentUrl).toBe(`https://${HOST}/agents/${result.did.split(':').pop()}/did.json`);
     // Story F-1's credentials: the identity credential (no custody claims: those stay in the custody record) and one attestation per scope.
     expect(h.issued[0]!.input).toEqual({ agentDid: result.did, name: 'Serverless Bot', ownerDid: 'did:web:helix.example', issuerDid: 'did:web:helix.example' });
-    expect(h.attested).toEqual([{ agentDid: result.did, capability: 'read:orders', vcId: 'att:test:1' }]);
+    expect(h.attested).toEqual([{ agentDid: result.did, capability: 'read:orders', vcId: 'att:test:1', issuerDid: 'did:web:helix.example' }]);
     expect(await h.records.findRecord(result.did)).toMatchObject({ keyCustody: 'helix', didHosting: 'helix', credentialVcId: 'vc:test:1' });
     expect(events(h, CustodyEvents.CUSTODY_CHOSEN)).toEqual([
       expect.objectContaining({ actor: 'admin', did: result.did, subjectType: 'agent', keyCustody: 'helix', didHosting: 'helix', source: { keyCustody: 'override', didHosting: 'override' } }),

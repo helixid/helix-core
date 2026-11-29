@@ -112,7 +112,7 @@ export interface Harness {
   /** Identity credentials issued (story F-1), in order; `vcId` is `vc:test:<n>`. */
   issued: { input: Record<string, unknown>; vcId: string }[];
   /** Capability attestations issued, one per scope. */
-  attested: { agentDid: string; capability: string; vcId: string }[];
+  attested: { agentDid: string; capability: string; vcId: string; issuerDid?: string | undefined }[];
   /** The owner's domain: URL → JSON body (or a status code). */
   web: Map<string, unknown>;
   fetched: string[];
@@ -157,7 +157,7 @@ export function harness(overrides: Partial<CustodyServiceOptions> = {}): Harness
       issueAttestations: async (input) =>
         input.capabilities.map((capability) => {
           const vcId = `att:test:${attested.length + 1}`;
-          attested.push({ agentDid: input.agentDid, capability, vcId });
+          attested.push({ agentDid: input.agentDid, capability, vcId, ...(input.issuerDid === undefined ? {} : { issuerDid: input.issuerDid }) });
           return { id: vcId };
         }),
     },

@@ -136,8 +136,9 @@ const credentialRoutes: FastifyPluginAsync<CredentialRouteOptions> = async (fast
   });
 
   // POST /agents/:did/attestations - issue one attestation. Body is either
-  // `{ capability }` (Helix issuer signs) or `{ attestation }` (an owner
-  // signed it through the SDK; verified, then kept).
+  // `{ capability }` (the agent's controller signs: the DID that issued its
+  // identity credential) or `{ attestation }` (an owner signed it through the
+  // SDK; verified, then kept).
   fastify.post('/agents/:did/attestations', async (request, reply) => {
     try {
       adminFirst(request);
