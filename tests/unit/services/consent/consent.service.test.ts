@@ -1,20 +1,23 @@
 // Copyright 2026 DgVerse LLP
 // KYA-OS story L3-H: the root delegation signed by the user's did:key at consent. Request, page, click,
 // renewal inside the window, withdrawal under the user's key, and crypto-shredding, over real keys.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   ErrorCode,
   HelixError,
+  buildDelegationHop,
   evaluateDelegationChain,
   hashJson,
   publicKeyFromDidKey,
+  rootHopInput,
   verifyDelegationHop,
+  type SignedDelegationHop,
 } from '../../../../src/core/index.js';
 import type { DidResolver } from '../../../../src/core/credentials/index.js';
 import { readUnsignedGrant } from '../../../../src/services/consent/consent.service.js';
 import { CONSENT_REQUEST_TYP, signRequest } from '../../../../src/services/consent/signed-request.js';
 import { serviceUserRefOf } from '../../../../src/services/consent/user-key.service.js';
-import { AGENT, API, HELIX, OTHER_AGENT, OTHER_SERVICE, STRANGER_SERVICE, SERVICE, consentWorld } from './harness.js';
+import { AGENT, API, OTHER_AGENT, OTHER_SERVICE, STRANGER_SERVICE, SERVICE, consentWorld, type ConsentWorld } from './harness.js';
 
 /** did:key alone: no lookup, no hosting. */
 const didKeyOnly = (async (did: string) => {
@@ -22,6 +25,17 @@ const didKeyOnly = (async (did: string) => {
   const { didKeyDocument } = await import('../../../../src/core/index.js');
   return didKeyDocument(did);
 }) as unknown as DidResolver;
+
+/** A hand-off `from` signed itself in its SDK and Helix keeps a copy of: a first link no user signed. */
+async function handOff(world: ConsentWorld, from: typeof AGENT, to: string): Promise<SignedDelegationHop> {
+  const statusEntry = await world.statusLists.statusEntryFor(from.did);
+  const link = await buildDelegationHop(
+    rootHopInput({ invoker: to, invocationTarget: SERVICE.did, allowedAction: ['orders:read'], validUntil: new Date(world.now() + 3_600_000).toISOString(), statusEntry, onBehalfOf: from.did, issuerType: 'agent' }),
+    from.signer,
+  );
+  await world.credentials.registerLink(link, from.did, world.resolve, 'r');
+  return link;
+}
 
 async function refusal(promise: Promise<unknown>): Promise<HelixError> {
   try {
@@ -348,6 +362,9 @@ describe('the service submits an unsigned grant for itself (points 2, 3)', () =>
     for (const bad of [42, 'a.b', 'not-base64.e30.x', `${Buffer.from('{"alg":"EdDSA"}').toString('base64url')}.bm90IGpzb24.x`, `${Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: CONSENT_REQUEST_TYP })).toString('base64url')}.${Buffer.from('[]').toString('base64url')}.x`]) {
       expect((await refusal(world.consent.createRequest(bad, 'r'))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
     }
+    // The right typ, but a payload that is not JSON.
+    const notJson = `${Buffer.from(JSON.stringify({ alg: 'EdDSA', typ: CONSENT_REQUEST_TYP, kid: `${SERVICE.did}#key-1` })).toString('base64url')}.bm90IGpzb24.${Buffer.alloc(64).toString('base64url')}`;
+    expect((await refusal(world.consent.createRequest(notJson, 'r'))).message).toMatch(/payload is not JSON/);
   });
 
   it('validates the rest of the request', async () => {
@@ -451,8 +468,8 @@ describe('the agent reads its grants back (nothing to keep in a file)', () => {
     world.advance(1);
     const fromBob = await world.consentTo({ serviceUserId: 'user-2' });
     await world.consentTo({ grant: world.grant({ agent: OTHER_AGENT.did }) });
-    // A first link somebody other than a user signed is not a consent, and is not listed.
-    await world.credentials.issueRootHop({ issuer: HELIX.did, invoker: AGENT.did, invocationTarget: SERVICE.did, allowedAction: ['orders:read'] }, 'r');
+    // A first link somebody other than a user signed (another agent's hand-off) is not a consent, and is not listed.
+    await handOff(world, OTHER_AGENT, AGENT.did);
     expect(await find({})).toEqual([fromBob.approved.hop.id, atAir.approved.hop.id, atShop.approved.hop.id]);
     expect(await find({ serviceDid: OTHER_SERVICE.did })).toEqual([atAir.approved.hop.id]);
     expect(await find({}, OTHER_AGENT.signer)).toHaveLength(1);
@@ -539,8 +556,8 @@ describe('withdrawal', () => {
     expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }, OTHER_AGENT.signer), 'r'))).httpStatus).toBe(403);
     expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: 'urn:zcap:none' }), 'r'))).code).toBe(ErrorCode.CONSENT_NOT_FOUND);
     expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({}), 'r'))).code).toBe(ErrorCode.CONSENT_REQUEST_INVALID);
-    // A first link somebody else signed is not a consent.
-    const owned = await world.credentials.issueRootHop({ issuer: HELIX.did, invoker: AGENT.did, invocationTarget: SERVICE.did, allowedAction: ['orders:read'] }, 'r');
+    // A first link somebody else signed (an agent's hand-off) is not a consent.
+    const owned = await handOff(world, OTHER_AGENT, AGENT.did);
     expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: owned.id }), 'r'))).code).toBe(ErrorCode.CONSENT_NOT_FOUND);
     expect(await world.bitOf(approved.hop)).toMatchObject({ bit: false });
   });
@@ -565,5 +582,21 @@ describe('withdrawal', () => {
     world.revocations.revoke = revoke;
     await world.repo.markUserKeyShredded(approved.hop.issuer, new Date());
     expect((await refusal(world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'r'))).code).toBe(ErrorCode.USER_KEY_NOT_SIGNABLE);
+  });
+});
+
+describe('audit', () => {
+  it('never fails a consent because its event could not be recorded, rejected or thrown', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const rejecting = consentWorld({ consent: { audit: { record: async () => Promise.reject(new Error('sink down')) } as never } });
+      expect((await rejecting.consentTo()).approved.hop.id).toMatch(/^urn:/);
+      const throwing = consentWorld({ consent: { audit: { record: () => { throw 'not an error'; } } as never } });
+      expect((await throwing.consentTo()).approved.hop.id).toMatch(/^urn:/);
+      await vi.waitFor(() => expect(errors).toHaveBeenCalledWith('AUDIT_RECORD_FAILED', 'sink down'));
+      expect(errors).toHaveBeenCalledWith('AUDIT_RECORD_FAILED', 'not an error');
+    } finally {
+      errors.mockRestore();
+    }
   });
 });

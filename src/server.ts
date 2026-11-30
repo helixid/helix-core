@@ -258,8 +258,8 @@ const custodyRecheck = new CustodyRecheckScheduler(custodyService, { tickSeconds
 // Services created through the custody routes sign consent grants through
 // the KeyStore (stories rule 8).
 serviceProviderService.attachCustodialKeys(custodyService);
-// Delegation hops Helix issues for a custodial agent or service (POST /v1/grants,
-// /v1/grants/:id/hops) are signed with its KeyStore key too.
+// Delegation hops Helix adds under a stored one for a custodial agent or service
+// (POST /v1/grants/:id/hops) are signed with its KeyStore key too.
 credentialService.attachCustodialKeys(custodyService);
 // KYA-OS story L3-C: a custodial issuer's own status list is signed through its KeyStore key too.
 statusListPublisher.attachCustodialKeys(custodyService);

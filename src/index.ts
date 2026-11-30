@@ -113,7 +113,7 @@ export type {
   IssueAttestationsInput,
   IssueHopInput,
   IssueIdentityInput,
-  IssueRootHopInput,
+  IssueUserRootHopInput,
   StoredCredential,
 } from './services/credentials/credential.service.js';
 export { CustodySigner } from './services/credentials/custody-signer.js';

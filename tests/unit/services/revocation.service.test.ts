@@ -7,14 +7,17 @@ import {
   DEFAULT_STATUS_LIST_ID,
   EnvSigner,
   ErrorCode,
+  buildDelegationHop,
   derivePublicKey,
   generateKeyPair,
   publicKeyToMultibase,
+  rootHopInput,
   signDataIntegrity,
   signJws,
   statusListIdFor,
   type DIDDocument,
   type SignedDelegationHop,
+  type Signer,
 } from '../../../src/core/index.js';
 import type { DidResolver } from '../../../src/core/credentials/index.js';
 import { VcRepository } from '../../../src/repositories/vc.repository.js';
@@ -118,15 +121,23 @@ function world() {
 
 type World = ReturnType<typeof world>;
 
-/** A root hop by the Helix issuer to `parent`, a child hop by `parent` to `child`, a grandchild by `child` to `grand`. */
-async function chainOf(w: World): Promise<{ root: SignedDelegationHop; child: SignedDelegationHop; grand: SignedDelegationHop; parent: string; childDid: string; grandDid: string }> {
+/**
+ * A chain of three links: the first is a hand-off `starter` signed itself and Helix keeps a copy of, to
+ * `parent`; then a child hop by `parent` to `child`, and a grandchild by `child` to `grand`.
+ */
+async function chainOf(w: World): Promise<{ root: SignedDelegationHop; child: SignedDelegationHop; grand: SignedDelegationHop; starter: Awaited<ReturnType<World['custodial']>>; parent: string; childDid: string; grandDid: string }> {
+  const starter = await w.custodial();
   const parent = await w.custodial();
   const childAgent = await w.custodial();
   const grandAgent = await w.custodial();
-  const root = await w.credentials.issueRootHop({ issuer: helixDid, invoker: parent.did, invocationTarget: RESOURCE, allowedAction: ['orders:read'] }, 'req');
+  const root = await buildDelegationHop(
+    rootHopInput({ invoker: parent.did, invocationTarget: RESOURCE, allowedAction: ['orders:read'], validUntil: new Date(Date.now() + 86_400_000).toISOString(), statusEntry: await w.statusLists.statusEntryFor(starter.did), onBehalfOf: starter.did, issuerType: 'agent' }),
+    starter.signer,
+  );
+  await w.credentials.registerLink(root, starter.did, w.resolve, 'req');
   const { hop: child } = await w.credentials.issueHop(root.id, { invoker: childAgent.did, allowedAction: ['orders:read'] }, 'req');
   const { hop: grand } = await w.credentials.issueHop(child.id, { invoker: grandAgent.did, allowedAction: ['orders:read'] }, 'req');
-  return { root, child, grand, parent: parent.did, childDid: childAgent.did, grandDid: grandAgent.did };
+  return { root, child, grand, starter, parent: parent.did, childDid: childAgent.did, grandDid: grandAgent.did };
 }
 
 describe('signed per-issuer status lists', () => {
@@ -137,12 +148,17 @@ describe('signed per-issuer status lists', () => {
 
   it('puts each credential on its issuer\'s own list, signed by that issuer, with a window', async () => {
     const { root, child } = await chainOf(w);
-    expect(root.credentialStatus.statusListCredential).toBe(`${API}/v1/status-list/${DEFAULT_STATUS_LIST_ID}`);
+    // Each link sits on the list of the agent that signed it, the hand-off that starts the chain included.
+    expect(root.credentialStatus.statusListCredential).toBe(`${API}/v1/status-list/${statusListIdFor(root.issuer, helixDid)}`);
     expect(child.credentialStatus.statusListCredential).toBe(`${API}/v1/status-list/${statusListIdFor(child.issuer, helixDid)}`);
-    const rootList = await w.statusLists.getSigned(DEFAULT_STATUS_LIST_ID);
-    expect(rootList).toMatchObject({
+    expect((await w.served(statusListIdFor(root.issuer, helixDid))).issuer).toBe(root.issuer);
+    // What the Helix issuer signs (an identity credential) sits on its default list.
+    const identity = await w.credentials.issueIdentity({ agentDid: child.credentialSubject.invoker!, name: 'a', ownerDid }, 'req');
+    expect(identity.credentialStatus.statusListCredential).toBe(`${API}/v1/status-list/${DEFAULT_STATUS_LIST_ID}`);
+    const helixList = await w.statusLists.getSigned(DEFAULT_STATUS_LIST_ID);
+    expect(helixList).toMatchObject({
       '@context': ['https://www.w3.org/ns/credentials/v2'],
-      id: root.credentialStatus.statusListCredential,
+      id: identity.credentialStatus.statusListCredential,
       type: ['VerifiableCredential', 'BitstringStatusListCredential'],
       issuer: helixDid,
       validFrom: '2026-06-01T00:00:00.000Z',
@@ -150,27 +166,26 @@ describe('signed per-issuer status lists', () => {
       credentialSubject: { type: 'BitstringStatusList', statusPurpose: 'revocation' },
       proof: { type: 'DataIntegrityProof', cryptosuite: 'eddsa-jcs-2022', verificationMethod: `${helixDid}#${helixDid.slice('did:key:'.length)}`, proofPurpose: 'assertionMethod' },
     });
-    expect(rootList.credentialSubject.encodedList.startsWith('u')).toBe(true);
+    expect(helixList.credentialSubject.encodedList.startsWith('u')).toBe(true);
     const childList = await w.served(statusListIdFor(child.issuer, helixDid));
     expect(childList.issuer).toBe(child.issuer);
     expect(await w.bitOf(child)).toBe(0);
-    const identity = await w.credentials.issueIdentity({ agentDid: child.credentialSubject.invoker!, name: 'a', ownerDid }, 'req');
-    expect(identity.credentialStatus.statusListCredential).toBe(root.credentialStatus.statusListCredential);
   });
 
   it('republishes on change and before expiry, and serves the same version in between', async () => {
     const { root } = await chainOf(w);
-    const first = await w.statusLists.getSigned(DEFAULT_STATUS_LIST_ID);
-    expect(await w.statusLists.getSigned(DEFAULT_STATUS_LIST_ID)).toBe(first);
+    const listId = statusListIdFor(root.issuer, helixDid);
+    const first = await w.statusLists.getSigned(listId);
+    expect(await w.statusLists.getSigned(listId)).toBe(first);
     w.advance(541);
-    const refreshed = await w.statusLists.getSigned(DEFAULT_STATUS_LIST_ID);
+    const refreshed = await w.statusLists.getSigned(listId);
     expect(refreshed.validFrom).not.toBe(first.validFrom);
     await w.statusLists.revokeVC(root.id, 'req');
-    const changed = await w.statusLists.getSigned(DEFAULT_STATUS_LIST_ID);
+    const changed = await w.statusLists.getSigned(listId);
     expect(changed.proof.proofValue).not.toBe(refreshed.proof.proofValue);
     expect(await w.bitOf(root)).toBe(1);
     w.advance(541);
-    expect(await w.publisher.refreshDue()).toEqual(expect.arrayContaining([DEFAULT_STATUS_LIST_ID]));
+    expect(await w.publisher.refreshDue()).toEqual(expect.arrayContaining([listId]));
     w.publisher.startRefresh(10_000);
     w.publisher.startRefresh(10_000);
     w.publisher.stopRefresh();
@@ -327,9 +342,9 @@ describe('POST /v1/revocations service: revoke(credentialId, revokerSigner)', ()
   });
 
   it('cascade: revoking the root marks every descendant revoked, flips each bit, audits and signals each', async () => {
-    const { root, child, grand } = await chainOf(w);
-    const outcome = await w.revocations.revoke(root.id, helixSigner, 'req-r');
-    expect(outcome).toEqual({ credentialId: root.id, revoker: helixDid, revoked: [root.id, child.id, grand.id] });
+    const { root, child, grand, starter } = await chainOf(w);
+    const outcome = await w.revocations.revoke(root.id, starter.signer, 'req-r');
+    expect(outcome).toEqual({ credentialId: root.id, revoker: starter.did, revoked: [root.id, child.id, grand.id] });
     for (const hop of [root, child, grand]) {
       expect((await w.vcRepo.findByVcId(hop.id))!.revokedAt).not.toBeNull();
       expect(await w.bitOf(hop)).toBe(1);
@@ -340,7 +355,7 @@ describe('POST /v1/revocations service: revoke(credentialId, revokerSigner)', ()
       expect.objectContaining({
         outcome: 'succeeded',
         correlationId: 'req-r',
-        actor: { kind: 'public_did', did: helixDid },
+        actor: { kind: 'public_did', did: starter.did },
         details: { family: 'delegation', phase: 'revoked', delegationRef: root.id },
       }),
     ]);
@@ -350,7 +365,7 @@ describe('POST /v1/revocations service: revoke(credentialId, revokerSigner)', ()
       { family: 'delegation', phase: 'cascade_revoked', delegationRef: grand.id, parentRef: root.id },
     ]);
     for (const event of cascaded) {
-      expect(event).toMatchObject({ actor: { kind: 'public_did', did: helixDid }, reason: { code: 'ancestor_revoked' }, action: { category: 'credential', name: 'cascade_revoked' } });
+      expect(event).toMatchObject({ actor: { kind: 'public_did', did: starter.did }, reason: { code: 'ancestor_revoked' }, action: { category: 'credential', name: 'cascade_revoked' } });
     }
     expect(events.map((event) => event.credentialId)).toEqual([root.id, child.id, grand.id]);
     for (const event of events) {
@@ -370,18 +385,20 @@ describe('POST /v1/revocations service: revoke(credentialId, revokerSigner)', ()
   });
 
   it('allows the direct issuer, an ancestor issuer and the root; refuses the subject and strangers', async () => {
-    const { root, child, grand, grandDid } = await chainOf(w);
+    const { root, child, grand, starter, grandDid } = await chainOf(w);
     const subjectSigner = await w.credentials.signerFor(grandDid);
     await expect(w.revocations.revoke(grand.id, subjectSigner, 'req')).rejects.toMatchObject({ code: ErrorCode.REVOCATION_FORBIDDEN, httpStatus: 403 });
     const stranger = await w.custodial();
     await expect(w.revocations.revoke(grand.id, stranger.signer, 'req')).rejects.toMatchObject({ code: ErrorCode.REVOCATION_FORBIDDEN });
-    // Ancestor issuer: the root's issuer (the Responsible Party) revokes the grandchild directly.
-    expect((await w.revocations.revoke(grand.id, helixSigner, 'req')).revoked).toEqual([grand.id]);
+    // The Helix issuer signed no link of this chain, so it is a stranger to it too.
+    await expect(w.revocations.revoke(grand.id, helixSigner, 'req')).rejects.toMatchObject({ code: ErrorCode.REVOCATION_FORBIDDEN });
+    // Ancestor issuer: the root's issuer (the Responsible Party, the agent that started the chain) revokes the grandchild directly.
+    expect((await w.revocations.revoke(grand.id, starter.signer, 'req')).revoked).toEqual([grand.id]);
     // Direct issuer of the child hop.
     expect((await w.revocations.revoke(child.id, await w.credentials.signerFor(child.issuer), 'req')).revoked).toEqual([child.id]);
-    await expect(w.revocations.revoke(child.id, helixSigner, 'req')).rejects.toMatchObject({ code: ErrorCode.VC_ALREADY_REVOKED, httpStatus: 409 });
-    await expect(w.revocations.revoke('urn:zcap:none', helixSigner, 'req')).rejects.toMatchObject({ code: ErrorCode.VC_NOT_FOUND, httpStatus: 404 });
-    expect((await w.revocations.revoke(root.id, helixSigner, 'req')).revoked).toEqual([root.id]);
+    await expect(w.revocations.revoke(child.id, starter.signer, 'req')).rejects.toMatchObject({ code: ErrorCode.VC_ALREADY_REVOKED, httpStatus: 409 });
+    await expect(w.revocations.revoke('urn:zcap:none', starter.signer, 'req')).rejects.toMatchObject({ code: ErrorCode.VC_NOT_FOUND, httpStatus: 404 });
+    expect((await w.revocations.revoke(root.id, starter.signer, 'req')).revoked).toEqual([root.id]);
   });
 
   it('an identity credential: its issuer and its responsibleParty may revoke it, the agent may not', async () => {
@@ -395,51 +412,52 @@ describe('POST /v1/revocations service: revoke(credentialId, revokerSigner)', ()
   });
 
   it('checks the request: a compact JWS of the right type, audience and time, signed by the revoker', async () => {
-    const { root } = await chainOf(w);
-    const claims = { iss: helixDid, credentialId: root.id, iat: Math.floor(w.now() / 1000), jti: 'urn:uuid:j', aud: AUDIENCE };
-    const sign = (payload: Record<string, unknown>, typ: string | null = REVOCATION_REQUEST_TYP, signer = helixSigner) =>
+    const { root, starter } = await chainOf(w);
+    const claims = { iss: starter.did, credentialId: root.id, iat: Math.floor(w.now() / 1000), jti: 'urn:uuid:j', aud: AUDIENCE };
+    const sign = (payload: Record<string, unknown>, typ: string | null = REVOCATION_REQUEST_TYP, signer: Signer = starter.signer) =>
       signJws(payload, signer, typ === null ? {} : { header: { typ } });
     const refused = async (request: unknown, code: string) => expect(w.revocations.revokeSigned(request, 'req')).rejects.toMatchObject({ code });
     await refused(42, ErrorCode.REVOCATION_REQUEST_INVALID);
     await refused('a.b.c', ErrorCode.REVOCATION_REQUEST_INVALID);
     await refused(await sign(claims, null), ErrorCode.REVOCATION_REQUEST_INVALID);
-    const header = Buffer.from(JSON.stringify({ alg: 'EdDSA', kid: `${helixDid}#key-1`, typ: REVOCATION_REQUEST_TYP })).toString('base64url');
+    const header = Buffer.from(JSON.stringify({ alg: 'EdDSA', kid: `${starter.did}#key-1`, typ: REVOCATION_REQUEST_TYP })).toString('base64url');
     await refused(`${header}.${Buffer.from('not json').toString('base64url')}.${Buffer.alloc(64).toString('base64url')}`, ErrorCode.REVOCATION_REQUEST_INVALID);
     await refused(await sign({ ...claims, iss: 'helix' }), ErrorCode.REVOCATION_REQUEST_INVALID);
     await refused(await sign({ ...claims, credentialId: '' }), ErrorCode.REVOCATION_REQUEST_INVALID);
     await refused(await sign({ ...claims, jti: '' }), ErrorCode.REVOCATION_REQUEST_INVALID);
     await refused(await sign({ ...claims, aud: 'https://elsewhere' }), ErrorCode.REVOCATION_REQUEST_INVALID);
     await refused(await sign({ ...claims, iat: claims.iat - 600 }), ErrorCode.REVOCATION_REQUEST_INVALID);
-    // Claims Helix, signed by the owner's key.
-    const forged = await sign(claims, REVOCATION_REQUEST_TYP, { did: helixDid, kid: 'key-1', sign: (data: Uint8Array) => ownerSigner.sign(data) } as never);
+    // Claims the starter, signed by the owner's key.
+    const forged = await sign(claims, REVOCATION_REQUEST_TYP, { did: starter.did, kid: starter.signer.kid, sign: (data: Uint8Array) => ownerSigner.sign(data) } as never);
     await expect(w.revocations.revokeSigned(forged, 'req')).rejects.toMatchObject({ code: ErrorCode.REVOCATION_SIGNATURE_INVALID, httpStatus: 401 });
     const unknownKey = generateKeyPair();
     const unknownDid = `did:key:${publicKeyToMultibase(unknownKey.publicKey)}`;
     const unresolved = await sign({ ...claims, iss: unknownDid }, REVOCATION_REQUEST_TYP, new EnvSigner({ did: unknownDid, envVar: 'U', env: { U: unknownKey.privateKey } }));
     await expect(w.revocations.revokeSigned(unresolved, 'req')).rejects.toMatchObject({ code: ErrorCode.REVOCATION_SIGNATURE_INVALID });
-    expect((await w.revocations.revokeSigned(await w.revocations.signRequest(root.id, helixSigner), 'req')).revoked).toHaveLength(3);
+    expect((await w.revocations.revokeSigned(await w.revocations.signRequest(root.id, starter.signer), 'req')).revoked).toHaveLength(3);
   });
 });
 
 describe('key revocation by an ancestor issuer (story C-E point 5)', () => {
   it('accepts the issuer of a hop delegated to the subject, or of a hop above one; refuses the subject, a stranger and a malformed request', async () => {
     const w = world();
-    const { parent, childDid, grandDid } = await chainOf(w);
+    const { starter, parent, childDid, grandDid } = await chainOf(w);
     const parentSigner = await w.credentials.signerFor(parent);
     const childSigner = await w.credentials.signerFor(childDid);
-    // The grand agent's key: its direct issuer (child), the issuer above it (parent) and the root (Helix) may revoke it.
-    for (const signer of [childSigner, parentSigner, helixSigner]) {
+    // The grand agent's key: its direct issuer (child), the issuer above it (parent) and the root (the agent that started the chain) may revoke it.
+    for (const signer of [childSigner, parentSigner, starter.signer]) {
       expect(await w.revocations.verifyKeyRevocation(await w.revocations.signKeyRevocation(grandDid, `${grandDid}#key-1`, signer), grandDid, 'key-1')).toBe(signer.did);
     }
     const grandSigner = await w.credentials.signerFor(grandDid);
     await expect(w.revocations.verifyKeyRevocation(await w.revocations.signKeyRevocation(grandDid, 'key-1', grandSigner), grandDid, 'key-1')).rejects.toMatchObject({ code: ErrorCode.REVOCATION_FORBIDDEN, httpStatus: 403 });
-    // The owner issued nothing in this chain.
+    // The owner and the Helix issuer issued nothing in this chain.
     await expect(w.revocations.verifyKeyRevocation(await w.revocations.signKeyRevocation(grandDid, 'key-1', ownerSigner), grandDid, 'key-1')).rejects.toThrow(/issued no delegation/);
+    await expect(w.revocations.verifyKeyRevocation(await w.revocations.signKeyRevocation(grandDid, 'key-1', helixSigner), grandDid, 'key-1')).rejects.toThrow(/issued no delegation/);
     // The request names another subject or key, has the credential typ, or is not a JWS.
-    const forParent = await w.revocations.signKeyRevocation(parent, 'key-1', helixSigner);
+    const forParent = await w.revocations.signKeyRevocation(parent, 'key-1', starter.signer);
     await expect(w.revocations.verifyKeyRevocation(forParent, grandDid, 'key-1')).rejects.toThrow(/did must be/);
     await expect(w.revocations.verifyKeyRevocation(forParent, parent, 'key-2')).rejects.toThrow(/kid must be/);
-    await expect(w.revocations.verifyKeyRevocation(await w.revocations.signRequest('urn:x', helixSigner), parent, 'key-1')).rejects.toThrow(/typ must be kya-os-key-revocation\+jwt/);
+    await expect(w.revocations.verifyKeyRevocation(await w.revocations.signRequest('urn:x', starter.signer), parent, 'key-1')).rejects.toThrow(/typ must be kya-os-key-revocation\+jwt/);
     await expect(w.revocations.verifyKeyRevocation('nope', parent, 'key-1')).rejects.toMatchObject({ code: ErrorCode.REVOCATION_REQUEST_INVALID });
     // A repository that cannot list a subject's hops accepts nobody.
     const blind = new RevocationService({ repo: { findByVcId: w.vcRepo.findByVcId.bind(w.vcRepo), findActiveChildren: w.vcRepo.findActiveChildren.bind(w.vcRepo) }, statusLists: w.statusLists, resolveDid: w.resolve, audience: AUDIENCE, clock: w.now });

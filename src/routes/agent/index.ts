@@ -15,7 +15,8 @@ export interface AgentRouteOptions {
   /**
    * Issues and revokes the split credentials of KYA-OS story F-1 (identity,
    * capability attestations, delegation hops). Required for the /agents/:did
-   * credential routes and /grants; without it those routes answer 503.
+   * credential routes and /grants/:id (hops, chain, revoke); without it those
+   * routes answer 503.
    */
   credentialService?: CredentialService | undefined;
   /** Required to call POST /agents/:did/vp — see that route's comment for why. */
@@ -28,7 +29,7 @@ export interface AgentRouteOptions {
   createAgentRoute?: boolean | undefined;
   /**
    * Whether this plugin registers the F-1 credential routes (`credentialRoutes`:
-   * /agents/:did/credentials, attestations, /grants) behind the admin key.
+   * /agents/:did/credentials, attestations, /grants/:id) behind the admin key.
    * False when the host registers them itself with its own `authorize`.
    */
   credentialRoutes?: boolean | undefined;

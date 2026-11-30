@@ -6,14 +6,18 @@ import {
   ErrorCode,
   HelixError,
   buildCapabilityAttestation,
+  buildDelegationHop,
   derivePublicKey,
   evaluateDelegationChain,
   publicKeyToMultibase,
+  rootHopInput,
   verifyCapabilityAttestation,
   verifyDelegationChainProofs,
   verifyIdentityCredential,
   type BitstringStatusEntry,
+  type BuildDelegationHopInput,
   type DIDDocument,
+  type SignedDelegationHop,
 } from '../../../src/core/index.js';
 import { VcRepository } from '../../../src/repositories/vc.repository.js';
 import { DidKeyRepository } from '../../../src/repositories/did-key.repository.js';
@@ -38,12 +42,14 @@ describe('CredentialService', () => {
   let vcRepo: VcRepository;
   let keyRepo: DidKeyRepository;
   let custody: AesGcmKeyCustody;
-  let statusStore: { claimStatusListEntry: ReturnType<typeof vi.fn>; revokeVC: ReturnType<typeof vi.fn> };
+  let statusStore: { claimStatusListEntry: ReturnType<typeof vi.fn>; revokeVC: ReturnType<typeof vi.fn>; ownsEntry: ReturnType<typeof vi.fn> };
   let didService: { resolveDID: ReturnType<typeof vi.fn>; registerResolvedDID: ReturnType<typeof vi.fn> };
   let audit: TestAuditTrail;
   let service: CredentialService;
   let parentDid: string;
   let childDid: string;
+  /** The agent that starts the chains below with a hand-off of its own. */
+  let starterDid: string;
   const documents: Record<string, DIDDocument> = {};
   const resolve = (async (did: string) => documents[did]) as unknown as DidResolver;
 
@@ -67,6 +73,7 @@ describe('CredentialService', () => {
         await vcRepo.revokeVc(vcId, 'helix-status-list-1', 'list');
         return { vcId, revoked: true as const, revokedAt: new Date().toISOString() };
       }),
+      ownsEntry: vi.fn(async () => true),
     };
     didService = { resolveDID: vi.fn(async () => ({})), registerResolvedDID: vi.fn(async () => undefined) };
     audit = new TestAuditTrail();
@@ -83,7 +90,35 @@ describe('CredentialService', () => {
     documents[ownerDid] = testDidDocument(ownerDid, derivePublicKey(OWNER_KEY));
     parentDid = await custodialAgent();
     childDid = await custodialAgent();
+    starterDid = await custodialAgent();
   });
+
+  /**
+   * The first link of a chain as an agent signs it itself in its SDK: a
+   * hand-off from `from` to `to`, on an entry of `from`'s own list. Helix
+   * never signs a first link; it keeps a copy (`handOff`).
+   */
+  async function signHandOff(from: string, to: string, overrides: Partial<BuildDelegationHopInput> = {}): Promise<SignedDelegationHop> {
+    const entry = await (statusStore.claimStatusListEntry as CredentialStatusStore['claimStatusListEntry'])(from);
+    const statusEntry: BitstringStatusEntry = {
+      id: `${entry.statusListCredentialUrl}#${entry.statusListIndex}`,
+      type: 'BitstringStatusListEntry',
+      statusPurpose: 'revocation',
+      statusListIndex: String(entry.statusListIndex),
+      statusListCredential: entry.statusListCredentialUrl,
+    };
+    return buildDelegationHop(
+      rootHopInput({ invoker: to, invocationTarget: RESOURCE, allowedAction: ['read:orders'], validUntil: '2030-01-01T00:00:00Z', statusEntry, onBehalfOf: from, issuerType: 'agent', ...overrides }),
+      await service.signerFor(from),
+    );
+  }
+
+  /** A hand-off `from` signed, kept by Helix as the first link of a chain (`registerLink`). */
+  async function handOff(from: string, to: string, overrides: Partial<BuildDelegationHopInput> = {}): Promise<SignedDelegationHop> {
+    const link = await signHandOff(from, to, overrides);
+    await service.registerLink(link, from, resolve, 'req');
+    return link;
+  }
 
   describe('signerFor', () => {
     it('is the Helix issuer for its own DID, a custody signer for a held key, and refuses the rest', async () => {
@@ -229,6 +264,9 @@ describe('CredentialService', () => {
       expect(await vcRepo.findByVcId(issued[1]!.id)).toMatchObject({ vcType: 'CapabilityAttestationCredential', privilegeScopes: ['write:orders'], scopeKey: 'write:orders', statusListIndex: 2 });
       const none = await service.issueAttestations({ agentDid: childDid, capabilities: [], validUntil: null }, 'req');
       expect(none).toEqual([]);
+      // No validity given (null) is the same two years.
+      const [open] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:catalog'], validUntil: null }, 'req');
+      expect(Date.parse(open!.validUntil) - Date.now()).toBeGreaterThan(700 * 24 * 3600 * 1000);
     });
 
     it('signs with the given signer and honours validUntil', async () => {
@@ -303,29 +341,24 @@ describe('CredentialService', () => {
   });
 
   describe('hops', () => {
-    it('issues a root hop signed by a custodial key or by Helix, refusing an unknown issuer and an invalid root', async () => {
-      const root = await service.issueRootHop({ issuer: parentDid, invoker: childDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '10', currency: 'USD' }] }, 'req');
+    it('starts no chain itself: the first link is a hand-off the agent signed, kept as it was sent', async () => {
+      const root = await handOff(parentDid, childDid, { caveats: [{ type: 'MaxAmount', limit: '10', currency: 'USD' }] });
       expect(root.issuer).toBe(parentDid);
-      expect(root.credentialSubject).toMatchObject({ invoker: childDid, parentCapability: RESOURCE, invocationTarget: RESOURCE, allowedAction: ['read:orders'] });
+      expect(root.credentialSubject).toMatchObject({ invoker: childDid, parentCapability: RESOURCE, invocationTarget: RESOURCE, allowedAction: ['read:orders'], onBehalfOf: parentDid, issuerType: 'agent' });
       expect(await verifyDelegationChainProofs([root], resolve)).toEqual({ ok: true });
-      expect(await vcRepo.findByVcId(root.id)).toMatchObject({ subjectDid: childDid, vcType: 'DelegationCredential', privilegeScopes: ['read:orders'] });
+      expect(await vcRepo.findByVcId(root.id)).toMatchObject({ subjectDid: childDid, issuerDid: parentDid, vcType: 'DelegationCredential', privilegeScopes: ['read:orders'] });
       expect((await vcRepo.findByVcId(root.id))!.parentVcId ?? null).toBeNull();
-      const byHelix = await service.issueRootHop({ issuer: helixDid, invoker: childDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'], validUntil: '2027-01-01T00:00:00Z' }, 'req');
-      expect(byHelix.issuer).toBe(helixDid);
-      expect(byHelix.validUntil).toBe('2027-01-01T00:00:00Z');
-      await expect(service.issueRootHop({ issuer: 'did:key:z6MkNobody', invoker: childDid, invocationTarget: RESOURCE, allowedAction: [] }, 'req')).rejects.toMatchObject({ code: ErrorCode.AGENT_KEY_NOT_FOUND });
-      await expect(service.issueRootHop({ issuer: helixDid, invoker: childDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'], validUntil: '2020-01-01T00:00:00Z' }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_CHAIN_INVALID, httpStatus: 400 });
     });
 
     it('issues a child hop signed by the parent invoker, refuses a broadening one, and walks the stored chain', async () => {
       const grandchildDid = await custodialAgent();
-      const root = await service.issueRootHop({ issuer: helixDid, invoker: parentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders', 'write:orders'], caveats: [{ type: 'MaxAmount', limit: '100', currency: 'USD' }], validUntil: '2027-01-01T00:00:00Z' }, 'req');
+      const root = await handOff(starterDid, parentDid, { allowedAction: ['read:orders', 'write:orders'], caveats: [{ type: 'MaxAmount', limit: '100', currency: 'USD' }], validUntil: '2027-01-01T00:00:00Z' });
       const { hop, chain } = await service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '50', currency: 'USD' }] }, 'req');
       expect(hop.issuer).toBe(parentDid);
       expect(hop.validUntil).toBe(root.validUntil);
-      expect(hop.credentialSubject).toMatchObject({ invoker: childDid, parentCapability: root.credentialSubject.id, invocationTarget: RESOURCE });
+      expect(hop.credentialSubject).toMatchObject({ invoker: childDid, parentCapability: root.credentialSubject.id, invocationTarget: RESOURCE, onBehalfOf: starterDid, issuerType: 'agent' });
       expect(chain.map((h) => h.id)).toEqual([root.id, hop.id]);
-      expect(evaluateDelegationChain(chain, { resource: RESOURCE })).toMatchObject({ ok: true, leafInvoker: childDid, responsibleParty: helixDid });
+      expect(evaluateDelegationChain(chain, { resource: RESOURCE })).toMatchObject({ ok: true, leafInvoker: childDid, responsibleParty: starterDid });
       expect(await verifyDelegationChainProofs(chain, resolve)).toEqual({ ok: true });
       expect((await vcRepo.findByVcId(hop.id))!.parentVcId).toBe(root.id);
       const grand = await service.issueHop(hop.id, { invoker: grandchildDid, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '5', currency: 'USD' }], validUntil: '2026-12-01T00:00:00Z' }, 'req');
@@ -342,11 +375,11 @@ describe('CredentialService', () => {
       await expect(service.issueHop('urn:zcap:missing', { invoker: childDid, allowedAction: [] }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_PARENT_VC_NOT_FOUND });
       const identity = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
       await expect(service.issueHop(identity.id, { invoker: childDid, allowedAction: [] }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_PARENT_VC_NOT_FOUND });
-      const root = await service.issueRootHop({ issuer: helixDid, invoker: parentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] }, 'req');
+      const root = await handOff(starterDid, parentDid);
       await service.revokeHop(root.id, 'req');
       await expect(service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_CHAIN_INVALID, message: expect.stringContaining('revoked') });
       // A parent written with `controller` instead of `invoker` still names the delegate.
-      const controlled = await service.issueRootHop({ issuer: helixDid, invoker: parentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] }, 'req');
+      const controlled = await handOff(starterDid, parentDid);
       const record = (await vcRepo.findByVcId(controlled.id))!;
       const json = record.vcJson as { credentialSubject: Record<string, unknown> };
       json.credentialSubject['controller'] = json.credentialSubject['invoker'];
@@ -355,8 +388,10 @@ describe('CredentialService', () => {
       expect(hop.issuer).toBe(parentDid);
     });
 
-    it('refuses a root or child hop to a known agent whose identity is revoked or expired, or whose DID is deactivated, before signing', async () => {
-      const root = await service.issueRootHop({ issuer: helixDid, invoker: parentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] }, 'req');
+    it('refuses a first link or a child hop to a known agent whose identity is revoked or expired, or whose DID is deactivated, before signing', async () => {
+      const root = await handOff(starterDid, parentDid);
+      // Hand-offs the starter signed in its SDK, sent to Helix only once the agents below are revoked.
+      const toChild = await signHandOff(starterDid, childDid);
       const identity = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
       // A known agent with an active identity is delegated to as before.
       await service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req');
@@ -365,7 +400,7 @@ describe('CredentialService', () => {
       statusStore.claimStatusListEntry.mockClear();
       const revoked = { code: ErrorCode.AGENT_ACTIVE_CREDENTIAL_NOT_FOUND, httpStatus: 404, message: expect.stringContaining(childDid) };
       await expect(service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject(revoked);
-      await expect(service.issueRootHop({ issuer: helixDid, invoker: childDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject(revoked);
+      await expect(service.registerLink(toChild, starterDid, resolve, 'req')).rejects.toMatchObject(revoked);
       expect(signerFor).not.toHaveBeenCalled();
       expect(statusStore.claimStatusListEntry).not.toHaveBeenCalled();
 
@@ -381,6 +416,7 @@ describe('CredentialService', () => {
 
       // A deactivated DID is refused with the DID error, whatever its credentials.
       const deactivatedDid = await custodialAgent();
+      const toDeactivated = await signHandOff(starterDid, deactivatedDid);
       didService.resolveDID.mockImplementation(async (did: string) => {
         if (did === deactivatedDid) throw new HelixError(ErrorCode.DID_DEACTIVATED, 'DID is deactivated', 410);
         return {};
@@ -388,12 +424,12 @@ describe('CredentialService', () => {
       signerFor.mockClear();
       const deactivated = { code: ErrorCode.DID_DEACTIVATED, httpStatus: 410, message: expect.stringContaining(deactivatedDid) };
       await expect(service.issueHop(root.id, { invoker: deactivatedDid, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject(deactivated);
-      await expect(service.issueRootHop({ issuer: helixDid, invoker: deactivatedDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject(deactivated);
+      await expect(service.registerLink(toDeactivated, starterDid, resolve, 'req')).rejects.toMatchObject(deactivated);
       expect(signerFor).not.toHaveBeenCalled();
     });
 
     it('does not refuse an invoker this server has no record of, and relays other resolution failures', async () => {
-      const root = await service.issueRootHop({ issuer: helixDid, invoker: parentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] }, 'req');
+      const root = await handOff(starterDid, parentDid);
       // Unknown DID (not registered, no identity credential here): left to the route authorizer.
       didService.resolveDID.mockRejectedValueOnce(new HelixError(ErrorCode.DID_NOT_FOUND, 'nope', 404));
       const { hop } = await service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req');
@@ -404,7 +440,7 @@ describe('CredentialService', () => {
 
     it('revokes a hop and cascades to every hop below it; a missing or non-hop id is refused', async () => {
       const grandchildDid = await custodialAgent();
-      const root = await service.issueRootHop({ issuer: helixDid, invoker: parentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] }, 'req');
+      const root = await handOff(starterDid, parentDid);
       const { hop } = await service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req');
       const grand = await service.issueHop(hop.id, { invoker: grandchildDid, allowedAction: ['read:orders'] }, 'req');
       const revoked = await service.revokeHop(hop.id, 'req');
@@ -417,7 +453,7 @@ describe('CredentialService', () => {
 
     it('revokes the whole cascade in one call when the status store can (story L3-C: one transaction)', async () => {
       const grandchildDid = await custodialAgent();
-      const root = await service.issueRootHop({ issuer: helixDid, invoker: parentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] }, 'req');
+      const root = await handOff(starterDid, parentDid);
       const { hop } = await service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req');
       const grand = await service.issueHop(hop.id, { invoker: grandchildDid, allowedAction: ['read:orders'] }, 'req');
       const revokeMany = vi.fn(async (ids: readonly string[]) => ids.map((vcId) => ({ vcId })));

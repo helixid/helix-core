@@ -189,8 +189,10 @@ paths:
         private key (never sent to the API) and submits the signature to
         /v1/vcs/grant/finalize. The returned token expires after 5 minutes
         and is single-use. (Delegation used to follow this same
-        prepare/finalize pattern over HTTP; that route is gone -- delegation
-        is issued through POST /v1/grants and its hops.) The SP
+        prepare/finalize pattern over HTTP; that route is gone -- a
+        delegation chain starts with a user's grant signed at consent or a
+        hand-off an agent signs itself, and further links are added through
+        POST /v1/grants/{id}/hops.) The SP
         continues to own status list storage — this endpoint only builds the
         unsigned payload and claims a status list index.
       requestBody:

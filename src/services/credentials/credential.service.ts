@@ -124,14 +124,13 @@ export interface IssueAttestationsInput {
   signer?: Signer;
 }
 
-export interface IssueRootHopInput {
-  /** The signing party: the Helix issuer, or a DID whose key Helix holds in custody. */
-  issuer: string;
+/** The grant a user signs at consent (`issueUserRootHop`); the signer is the user's key. */
+export interface IssueUserRootHopInput {
   invoker: string;
   invocationTarget: string;
   allowedAction: readonly string[];
   caveats?: readonly Caveat[];
-  validUntil?: string;
+  validUntil: string;
 }
 
 export interface IssueHopInput {
@@ -575,43 +574,17 @@ export class CredentialService implements HopReissuer {
     }
   }
 
-  /** The root of a chain: `parentCapability` is the resource itself. Any issuer Helix can sign for may issue it. */
-  async issueRootHop(input: IssueRootHopInput, requestId: string): Promise<SignedDelegationHop> {
-    await this.assertInvokerNotRevoked(input.invoker, requestId);
-    await this.assertDelegationDepth(input.issuer, []);
-    const signer = await this.signerFor(input.issuer, requestId);
-    const statusEntry = await this.statusEntry(signer.did);
-    const hop = await buildDelegationHop(
-      rootHopInput({
-        invoker: input.invoker,
-        invocationTarget: input.invocationTarget,
-        allowedAction: input.allowedAction,
-        ...(input.caveats === undefined ? {} : { caveats: input.caveats }),
-        validUntil: input.validUntil ?? CredentialService.validUntil(undefined),
-        statusEntry,
-      }),
-      signer,
-    );
-    const evaluation = evaluateDelegationChain([hop]);
-    if (!evaluation.ok) {
-      throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, evaluation.reasons.join('; '), 400);
-    }
-    await this.store(hop, input.invoker, [...input.allowedAction], undefined, requestId);
-    return hop;
-  }
-
   /**
    * The grant a user's own did:key signs at consent: `issuer` is the user,
    * never Helix nor the service; the entry goes on the user's own status
    * list, which the same key signs. Only the consent service calls this,
    * with the Signer of the user key the click unlocked, so no route can sign
    * as a user. One grant per approval, valid as long as the user chose.
+   *
+   * This and an agent's own hand-off (`registerLink`) are the only ways a
+   * chain starts: Helix never signs the first link of a chain itself.
    */
-  async issueUserRootHop(
-    signer: Signer,
-    input: Omit<IssueRootHopInput, 'issuer' | 'validUntil'> & { validUntil: string },
-    requestId: string,
-  ): Promise<SignedDelegationHop> {
+  async issueUserRootHop(signer: Signer, input: IssueUserRootHopInput, requestId: string): Promise<SignedDelegationHop> {
     const statusEntry = await this.statusEntry(signer.did);
     const hop = await buildDelegationHop(
       rootHopInput({
@@ -643,6 +616,15 @@ export class CredentialService implements HopReissuer {
     const records = await this.vcRepo.findMany({ issuerDid, ...(agentDid === undefined ? {} : { subjectDid: agentDid }) });
     return records
       .filter((record) => record.vcType === DELEGATION_CREDENTIAL_TYPE && !record.parentVcId)
+      .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId))
+      .map((record) => stored<SignedDelegationHop>(record));
+  }
+
+  /** Every link `issuerDid` signed (first links and links under others), oldest first, each with its status. */
+  async linksIssuedBy(issuerDid: string): Promise<StoredCredential<SignedDelegationHop>[]> {
+    const records = await this.vcRepo.findMany({ issuerDid });
+    return records
+      .filter((record) => record.vcType === DELEGATION_CREDENTIAL_TYPE)
       .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId))
       .map((record) => stored<SignedDelegationHop>(record));
   }

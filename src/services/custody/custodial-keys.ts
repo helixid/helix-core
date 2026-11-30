@@ -24,7 +24,7 @@ import type { Signer } from '../../core/index.js';
  * Which server-side path asks for the signature, and its request: each
  * signature is audited as a custodial signature (F-3 point 8). Consent grants
  * signed by a custodial service; delegation hops Helix issues on behalf of a
- * custodial agent or service (`POST /v1/grants`, `/v1/grants/:id/hops`); and
+ * custodial agent or service, under a stored hop (`POST /v1/grants/:id/hops`); and
  * (story L3-C) the issuer's own status list, which the StatusListPublisher
  * signs; and an agent's identity credential and capability attestations,
  * which its account's DID issues (Harish, 2026-11-28). There is no VP signing (story F-2 removed it). A custodial agent can

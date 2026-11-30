@@ -38,6 +38,8 @@ describe('registerLink: the copy of a link its issuer signed itself', () => {
     const twin = await handOff(world, AGENT, OTHER_AGENT.did, { id: link.id });
     expect((await refusal(world.credentials.registerLink(twin, AGENT.did, world.resolve, 'r'))).httpStatus).toBe(409);
     expect((await world.credentials.grantsGivenTo(OTHER_AGENT.did)).map((grant) => grant.vcId)).toEqual([link.id]);
+    expect((await world.credentials.linksIssuedBy(AGENT.did)).map((issued) => issued.vcId)).toEqual([link.id]);
+    expect(await world.credentials.linksIssuedBy(OTHER_AGENT.did)).toEqual([]);
     await world.revocations.revoke(link.id, AGENT.signer, 'r3');
     expect((await world.vcRepo.findByVcId(link.id))!.revokedAt).not.toBeNull();
   });

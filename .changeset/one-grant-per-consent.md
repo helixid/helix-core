@@ -66,3 +66,11 @@ After Harish's answers of 29 Nov:
 - **Status entries.** `POST /v1/status-list/entries` takes `{request}`, a
   JWS the issuer signs (`STATUS_ENTRY_REQUEST_TYP`), for an agent of this
   deployment to claim an entry on its own list.
+- **Helix creates no first link.** `POST /v1/grants` and
+  `CredentialService.issueRootHop` are removed (`IssueRootHopInput` becomes
+  `IssueUserRootHopInput`, used by `issueUserRootHop`). A chain starts at
+  consent, or with a hand-off an agent signs itself, whose copy Helix keeps
+  (`POST /v1/status-list/links`, `CredentialService.registerLink`). Adding a
+  link under a stored one, reading a chain and revoking a link with
+  everything below it stay. `CredentialService.linksIssuedBy` lists the links
+  a DID signed.
