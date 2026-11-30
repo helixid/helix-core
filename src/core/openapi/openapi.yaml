@@ -755,6 +755,11 @@ components:
           minimum: 0
           maximum: 5
           default: 0
+          description: >
+            How many times the agent may pass its authority on, as for POST
+            /v1/agents. Kept with the token; every base visa the agent gets
+            when the token is redeemed carries it. Anything other than a whole
+            number from 0 to 5 is refused with 400 VALIDATION_ERROR.
     PrepareGrantRequest:
       type: object
       required:

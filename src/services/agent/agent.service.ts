@@ -16,6 +16,7 @@ import {
   signBytes,
   verifySignature,
   publicDid,
+  ValidationError,
   type AuditEventInput,
   type AuditTrail,
   type PartyRef,
@@ -52,6 +53,22 @@ type DIDResolveLike = DIDDocumentLike & {
  */
 export function hashToken(token: string): string {
   return createHash('sha256').update(token, 'utf8').digest('hex');
+}
+
+/** The highest `maxDelegationDepth` an agent may be given, by POST /v1/agents or by an enrollment token. */
+export const MAX_DELEGATION_DEPTH_LIMIT = 5;
+
+/**
+ * A requested `maxDelegationDepth`: 0 when left out, else a whole number from
+ * 0 to MAX_DELEGATION_DEPTH_LIMIT. POST /v1/agents and POST
+ * /v1/enrollment-tokens share it, so both refuse a bad value the same way.
+ */
+export function readMaxDelegationDepth(value: unknown): number {
+  if (value === undefined) return 0;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_DELEGATION_DEPTH_LIMIT) {
+    throw new ValidationError(`maxDelegationDepth must be a whole number from 0 to ${MAX_DELEGATION_DEPTH_LIMIT}`);
+  }
+  return value;
 }
 
 /**
@@ -140,6 +157,12 @@ export class AgentService implements IAgentService {
        * null, undefined or '' means the token has no expiry.
        */
       expiry?: number | null;
+      /**
+       * How many times the agent may pass its authority on, 0 to 5 (default
+       * 0). Kept with the token and written into every base visa the agent
+       * gets when the token is redeemed.
+       */
+      maxDelegationDepth?: number;
     },
     requestId: string,
   ): Promise<{ token: string; expiresAt?: string }> {
@@ -147,6 +170,7 @@ export class AgentService implements IAgentService {
     if (typeof input.agentName !== 'string' || input.agentName.trim() === '') {
       throw new HelixError(ErrorCode.VALIDATION_ERROR, 'agentName is required', 400);
     }
+    const maxDelegationDepth = readMaxDelegationDepth(input.maxDelegationDepth);
     // '' can still arrive at runtime from a JSON body even though the type says number.
     const expiry = input.expiry === null || (input.expiry as unknown) === '' ? undefined : input.expiry;
     if (expiry !== undefined && !(Number.isInteger(expiry) && expiry > 0)) {
@@ -177,7 +201,7 @@ export class AgentService implements IAgentService {
       agentName: input.agentName,
       requestedScopes: JSON.stringify(requestedScopes),
       requestedDomains: JSON.stringify(input.requestedDomains ?? []),
-      maxDelegationDepth: 0,
+      maxDelegationDepth,
       expiresAt: expiresAt ?? null,
     });
     this.audit({

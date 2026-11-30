@@ -108,7 +108,7 @@ import type {
   NewCustodyRecord,
 } from '../../repositories/custody.repository.js';
 import type { ServiceCreateData, ServiceRecord } from '../../repositories/service.repository.js';
-import { hashToken, normalizeDomain } from '../agent/agent.service.js';
+import { MAX_DELEGATION_DEPTH_LIMIT, hashToken, normalizeDomain, readMaxDelegationDepth } from '../agent/agent.service.js';
 import { generateServiceId } from '../service-provider/service-provider.service.js';
 import { hostedUrls } from '../../routes/entity-card/index.js';
 import { CustodyAudit, type CustodyActor, type CustodyFactsSink } from './custody-audit.js';
@@ -120,8 +120,8 @@ export const DEFAULT_ENROLLMENT_TTL_SECONDS = 24 * 60 * 60;
 export const DEFAULT_ROTATION_OVERLAP_SECONDS = 24 * 60 * 60;
 export const MAX_SIGN_PAYLOAD_BYTES = 64 * 1024;
 export const CUSTODY_DID_UPDATE_TYPE = 'custody_rotation';
-/** The bound the agent-create route's enrollment token documented for `maxDelegationDepth`. */
-export const MAX_DELEGATION_DEPTH_LIMIT = 5;
+// The `maxDelegationDepth` bound, shared with the enrollment-token route; kept exported from here as before.
+export { MAX_DELEGATION_DEPTH_LIMIT };
 
 /** What the service needs from the custody tables; `CustodyRepository` is the production one. */
 export interface CustodyRecords {
@@ -448,14 +448,6 @@ function readRequestedDomains(value: unknown): string[] | null {
     domains.push(normalized);
   }
   return domains.length > 0 ? domains : null;
-}
-
-function readMaxDelegationDepth(value: unknown): number {
-  if (value === undefined) return 0;
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_DELEGATION_DEPTH_LIMIT) {
-    throw new ValidationError(`maxDelegationDepth must be a whole number from 0 to ${MAX_DELEGATION_DEPTH_LIMIT}`);
-  }
-  return value;
 }
 
 /** The DID document's `#domain-N` LinkedDomains entries, as DIDService.createDID writes them. */

@@ -78,6 +78,8 @@ const agentRoutes: FastifyPluginAsync<AgentRouteOptions> = async (fastify, optio
         requestedScopes: string[];
         requestedDomains?: string[];
         expiry?: number;
+        /** 0 to 5, default 0; the redeemed agent's base visas carry it. */
+        maxDelegationDepth?: number;
       };
       const result = await options.agentService.generateEnrollmentToken(body, request.id);
       return reply.code(201).send(result);

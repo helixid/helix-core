@@ -46,6 +46,8 @@ export interface IAgentService {
       requestedScopes: string[];
       requestedDomains?: string[];
       expiry?: number | null;
+      /** 0 to 5, default 0; written into every base visa the redeemed agent gets. */
+      maxDelegationDepth?: number;
     },
     requestId: string,
   ): Promise<EnrollmentTokenResult>;

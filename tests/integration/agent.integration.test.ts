@@ -110,4 +110,49 @@ describe('agent integration', () => {
     expect(second.statusCode).toBe(409);
     expect(second.json().error.code).toBe('ENROLLMENT_TOKEN_ALREADY_USED');
   });
+
+  it("writes the token's maxDelegationDepth into every base visa the redeemed agent gets", async () => {
+    const app = makeApp();
+    const tokenRes = await app.inject({
+      method: 'POST',
+      url: '/v1/enrollment-tokens',
+      payload: { agentName: 'Deep Agent', requestedScopes: ['read:orders', 'write:orders'], maxDelegationDepth: 2 }
+    });
+    expect(tokenRes.statusCode).toBe(201);
+
+    const onboard = await app.inject({
+      method: 'POST',
+      url: '/v1/agents',
+      payload: { enrollmentToken: tokenRes.json().token }
+    });
+    expect(onboard.statusCode).toBe(201);
+    const attestations = onboard.json().attestations as Array<{ credentialSubject: { maxDelegationDepth?: number } }>;
+    expect(attestations).toHaveLength(2);
+    for (const attestation of attestations) expect(attestation.credentialSubject.maxDelegationDepth).toBe(2);
+  });
+
+  it('gives the agent depth 0 when the token request leaves maxDelegationDepth out', async () => {
+    const app = makeApp();
+    const tokenRes = await app.inject({
+      method: 'POST',
+      url: '/v1/enrollment-tokens',
+      payload: { agentName: 'Flat Agent', requestedScopes: ['read:orders'] }
+    });
+    const onboard = await app.inject({ method: 'POST', url: '/v1/agents', payload: { enrollmentToken: tokenRes.json().token } });
+    expect(onboard.json().attestations[0].credentialSubject.maxDelegationDepth).toBe(0);
+  });
+
+  it.each([6, -1, 1.5, '1'])('refuses maxDelegationDepth=%j with the POST /v1/agents error', async (maxDelegationDepth) => {
+    const app = makeApp();
+    const tokenRes = await app.inject({
+      method: 'POST',
+      url: '/v1/enrollment-tokens',
+      payload: { agentName: 'Bad Agent', requestedScopes: ['read:orders'], maxDelegationDepth }
+    });
+    expect(tokenRes.statusCode).toBe(400);
+    expect(tokenRes.json().error).toMatchObject({
+      code: 'VALIDATION_ERROR',
+      message: 'maxDelegationDepth must be a whole number from 0 to 5'
+    });
+  });
 });
