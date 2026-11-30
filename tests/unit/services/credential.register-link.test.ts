@@ -60,7 +60,7 @@ describe('registerLink: the copy of a link its issuer signed itself', () => {
     // A first link that does not say it is the agent's own hand-off: a user's grant is signed only at consent.
     expect((await store(await handOff(world, AGENT, OTHER_AGENT.did, { issuerType: 'user' }))).message).toMatch(/hand-off/);
     expect((await store(await handOff(world, AGENT, OTHER_AGENT.did, { onBehalfOf: OTHER_AGENT.did }))).message).toMatch(/hand-off/);
-    expect((await store(await handOff(world, AGENT, OTHER_AGENT.did, { onBehalfOf: undefined, issuerType: undefined }))).message).toMatch(/hand-off/);
+    expect((await store(await handOff(world, AGENT, OTHER_AGENT.did, { onBehalfOf: undefined, issuerType: undefined } as never))).message).toMatch(/hand-off/);
     // One that would not stand as a chain (already ended).
     expect((await store(await handOff(world, AGENT, OTHER_AGENT.did, { validUntil: new Date(Date.now() - 600_000).toISOString() }))).code).toBe(ErrorCode.DELEGATION_CHAIN_INVALID);
   });
