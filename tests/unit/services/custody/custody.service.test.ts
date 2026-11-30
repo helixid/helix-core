@@ -473,6 +473,9 @@ describe('services and owners (points 1 and 7)', () => {
     await expect(h.service.createService({ name: 'n', domain: 'd', requiredScopes: ['a'], keyCustody: 'helix', publicKeyJwk: clientKey().publicKeyJwk }, c)).rejects.toThrow(/send no publicKeyJwk/);
     await h.service.createService({ name: 'n', domain: 'd', requiredScopes: ['a'], keyCustody: 'helix' }, c);
     await expect(h.service.createService({ name: 'n', domain: 'd', requiredScopes: ['a'], keyCustody: 'helix' }, c)).rejects.toThrow(/already enrolled/);
+    // No domain, or a blank one: the service is enrolled all the same, with an empty domain.
+    expect((await h.service.createService({ name: 'no-domain', requiredScopes: ['a'], keyCustody: 'helix' } as never, c)).service).toMatchObject({ name: 'no-domain', domain: '' });
+    expect((await h.service.createService({ name: 'blank-domain', domain: '  ', requiredScopes: ['a'], keyCustody: 'helix' }, c)).service).toMatchObject({ domain: '' });
     const noServices = harness({ services: undefined });
     await expect(noServices.service.createService({ name: 'n', domain: 'd', requiredScopes: ['a'] }, noServices.context())).rejects.toThrow(/not configured/);
   });

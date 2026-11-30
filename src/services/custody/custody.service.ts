@@ -647,8 +647,9 @@ export class CustodyService implements CustodialKeys {
     const name = typeof input?.name === 'string' ? input.name.trim() : '';
     const domain = typeof input?.domain === 'string' ? input.domain.trim() : '';
     const requiredScopes = Array.isArray(input?.requiredScopes) ? parseScopes(input.requiredScopes) : [];
-    if (!name || !domain || requiredScopes.length === 0) {
-      throw new HelixError(ErrorCode.VALIDATION_ERROR, 'name, domain and requiredScopes are required', 400);
+    // The domain is optional (Harish, 2026-11-29): it only suggests the address of a DID the service hosts itself.
+    if (!name || requiredScopes.length === 0) {
+      throw new HelixError(ErrorCode.VALIDATION_ERROR, 'name and requiredScopes are required', 400);
     }
     const scopeProblem = findScopeProblem(requiredScopes);
     if (scopeProblem) throw new HelixError(ErrorCode.VALIDATION_ERROR, `requiredScopes: ${scopeProblem}`, 400);
