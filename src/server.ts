@@ -391,6 +391,8 @@ await app.register(statusListRoutes, {
     resolveDid: resolvePublicDid,
     apiBaseUrl: config.API_BASE_URL,
     mayClaim: async (did) => (await consentAgentScopes(serviceProviderService)(did)) !== undefined,
+    // The copy of each link an agent signs itself is kept, as for every credential Helix signs.
+    storeLink: (link, signerDid, requestId) => credentialService.registerLink(link, signerDid, resolvePublicDid, requestId),
   },
 });
 // KYA-OS story L3-C: signed revocation requests, cascading, and the revocation signal (SSE + RFC 8935 push).

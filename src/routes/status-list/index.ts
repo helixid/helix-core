@@ -17,6 +17,8 @@ import type { StatusListService } from '../../services/status-lists/status-list.
 
 /** An agent claiming an entry on its own status list, for a delegation link it signs itself. */
 export const STATUS_ENTRY_REQUEST_TYP = 'helix-status-entry+jwt';
+/** An agent handing Helix the copy of a link it signed, once the entry is in it. */
+export const LINK_COPY_REQUEST_TYP = 'helix-link-copy+jwt';
 
 /** Lets an issuer claim an entry on its own list with a request it signs (no admin key). */
 export interface SignedEntryClaims {
@@ -25,6 +27,8 @@ export interface SignedEntryClaims {
   apiBaseUrl: string;
   /** Whether `did` may keep a list here: an agent this deployment knows. Anyone else is refused, so a stranger cannot make lists. */
   mayClaim: (did: string) => Promise<boolean> | boolean;
+  /** Keeps the copy of a link `signerDid` signed itself (`CredentialService.registerLink`). Omitted, `POST /links` answers 503. */
+  storeLink?: ((link: unknown, signerDid: string, requestId: string) => Promise<{ id: string; stored: boolean }>) | undefined;
   jtis?: JtiStore | undefined;
   clock?: (() => number) | undefined;
 }
@@ -56,6 +60,11 @@ export interface StatusListRouteOptions {
  *   entry is on the signer's own list, never another's), or `{issuer}` with
  *   the admin key. An issuer that holds its own key signs the list too
  *   (the two routes above); Helix signs it for a key it holds.
+ * - `POST /v1/status-list/links` `{request}`: the copy of a link an agent
+ *   signed itself, in a JWS it signs (typ `helix-link-copy+jwt`, claim
+ *   `link`). The entry has to be in a link before it is signed, so the SDK
+ *   claims the entry, signs, and sends the copy here straight after. Helix
+ *   checks the link and keeps it, like every credential it signs itself.
  */
 const statusListRoutes: FastifyPluginAsync<StatusListRouteOptions> = async (fastify, options) => {
   const { statusLists, adminApiKey, signedEntryClaims } = options;
@@ -121,6 +130,25 @@ const statusListRoutes: FastifyPluginAsync<StatusListRouteOptions> = async (fast
         throw new HelixError(ErrorCode.REVOCATION_FORBIDDEN, `${claims.iss} is not an agent known to this deployment`, 403);
       }
       return reply.code(201).send(await statusLists.statusEntryFor(claims.iss));
+    },
+  );
+
+  fastify.post(
+    '/links',
+    { schema: { body: { type: 'object', required: ['request'], properties: { request: { type: 'string', minLength: 1, maxLength: 32768 } }, additionalProperties: false } } },
+    async (request, reply) => {
+      if (signedEntryClaims?.storeLink === undefined) {
+        throw new HelixError(ErrorCode.VALIDATION_ERROR, 'This deployment does not keep copies of links signed elsewhere', 503);
+      }
+      const claims = await verifySignedRequest((request.body as { request: string }).request, {
+        typ: LINK_COPY_REQUEST_TYP,
+        audience: `${signedEntryClaims.apiBaseUrl}/v1/status-list/links`,
+        resolveDid: signedEntryClaims.resolveDid,
+        jtis,
+        clock: signedEntryClaims.clock,
+      });
+      const kept = await signedEntryClaims.storeLink(claims['link'], claims.iss, request.id);
+      return reply.code(kept.stored ? 201 : 200).send(kept);
     },
   );
 

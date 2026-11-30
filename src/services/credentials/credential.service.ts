@@ -33,6 +33,7 @@ import {
   buildCapabilityAttestation,
   buildDelegationHop,
   buildIdentityCredential,
+  canonicalize,
   credentialDigest,
   delegationRef,
   UNKNOWN_DELEGATION_REF,
@@ -42,6 +43,7 @@ import {
   resolveDID as resolveDIDCore,
   rootHopInput,
   verifyCapabilityAttestation,
+  verifyDelegationHop,
   type BitstringStatusEntry,
   type AuditEventInput,
   type AuditTrail,
@@ -53,6 +55,7 @@ import {
   type SignedDelegationHop,
   type SignedIdentityCredential,
 } from '../../core/index.js';
+import type { DidResolver } from '../../core/credentials/index.js';
 
 const DID_PATTERN = /^did:[^\r\n]+$/;
 
@@ -147,6 +150,8 @@ export interface CredentialStatusStore {
   claimStatusListEntry(issuerDid?: string): Promise<{ statusListCredentialUrl: string; statusListIndex: number }>;
   revokeVC(vcId: string, requestId: string): Promise<{ vcId: string; revoked: true; revokedAt: string }>;
   revokeMany?(vcIds: readonly string[], context: { requestId: string }): Promise<unknown>;
+  /** Whether `entry` is one this deployment handed out on `issuerDid`'s own list. Absent: no link signed elsewhere can be stored. */
+  ownsEntry?(issuerDid: string, entry: { statusListCredential: string; statusListIndex: string }): Promise<boolean>;
 }
 
 export type CredentialVcRepository = Pick<
@@ -649,6 +654,78 @@ export class CredentialService implements HopReissuer {
       .filter((record) => record.vcType === DELEGATION_CREDENTIAL_TYPE && !record.parentVcId)
       .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId))
       .map((record) => stored<SignedDelegationHop>(record));
+  }
+
+  /**
+   * Keeps the copy of a link its issuer signed itself, in its SDK (Harish,
+   * 2026-11-29: every credential has its copy here). `signerDid` is who sent
+   * it, in a request it signed. Stored only when it is what Helix would have
+   * signed itself:
+   *
+   * - the link passes the schema and its own proof, and its issuer sent it;
+   * - its revocation entry is one this deployment handed out on the
+   *   issuer's own list, and no other credential uses it;
+   * - a first link is an agent's hand-off (`issuerType: agent`, on behalf of
+   *   the agent itself); a user's grant is signed only at consent;
+   * - a link under another names a stored, active parent that was delegated
+   *   to the issuer, keeps who the chain acts for, does not widen it, stays
+   *   inside every agent's delegation depth above it, and names an invoker
+   *   that is not a revoked agent.
+   *
+   * Sending the same link again changes nothing.
+   */
+  async registerLink(link: unknown, signerDid: string, resolveDid: DidResolver, requestId: string): Promise<{ id: string; stored: boolean }> {
+    const refuse = (message: string, status = 400): never => {
+      throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, message, status);
+    };
+    const verdict = await verifyDelegationHop(link, resolveDid);
+    if (!verdict.ok) return refuse(`the link does not verify: ${verdict.reason}${verdict.message === undefined ? '' : `: ${verdict.message}`}`);
+    const hop = link as SignedDelegationHop;
+    const subject = hop.credentialSubject;
+    if (hop.issuer !== signerDid) return refuse(`a link is stored by the agent that signed it: this one is ${hop.issuer}'s, sent by ${signerDid}`, 403);
+    const invoker = invokerOf(hop);
+    if (invoker === undefined) return refuse('the link names no invoker');
+    const existing = await this.vcRepo.findByVcId(hop.id);
+    if (existing) {
+      if (canonicalize(stored<SignedDelegationHop>(existing).credential) === canonicalize(hop)) return { id: hop.id, stored: false };
+      throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, `another credential is stored as ${hop.id}`, 409);
+    }
+    const entry = hop.credentialStatus;
+    if ((await this.statusStore.ownsEntry?.(hop.issuer, entry)) !== true) {
+      return refuse(`the link's revocation entry is not one handed out on ${hop.issuer}'s own list here`);
+    }
+    const sameEntry = (await this.vcRepo.findMany({ issuerDid: hop.issuer })).some((record) => {
+      const status = (stored<{ credentialStatus?: { statusListCredential?: string; statusListIndex?: string } }>(record).credential).credentialStatus;
+      return status?.statusListCredential === entry.statusListCredential && String(status.statusListIndex) === String(entry.statusListIndex);
+    });
+    if (sameEntry) throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, 'another credential already uses that revocation entry', 409);
+    await this.assertInvokerNotRevoked(invoker, requestId);
+    const first = subject.parentCapability === subject.invocationTarget;
+    let parentChain: SignedDelegationHop[] = [];
+    if (first) {
+      if (subject.issuerType !== 'agent' || subject.onBehalfOf !== hop.issuer) {
+        return refuse('a first link an agent signs is a hand-off: issuerType agent, onBehalfOf the agent itself');
+      }
+      await this.assertDelegationDepth(hop.issuer, []);
+    } else {
+      const parentRecord = await this.vcRepo.findByVcId(subject.parentCapability);
+      if (!parentRecord || parentRecord.vcType !== DELEGATION_CREDENTIAL_TYPE) {
+        throw new HelixError(ErrorCode.DELEGATION_PARENT_VC_NOT_FOUND, `No delegation hop ${subject.parentCapability}`, 404);
+      }
+      if (statusOf(parentRecord) !== 'active') return refuse(`Delegation hop ${subject.parentCapability} is ${statusOf(parentRecord)}`);
+      parentChain = await this.chainOf(subject.parentCapability);
+      const parent = parentChain[parentChain.length - 1]!;
+      if (invokerOf(parent) !== hop.issuer) return refuse(`${subject.parentCapability} was not delegated to ${hop.issuer}`, 403);
+      const root = parentChain[0]!;
+      if (subject.issuerType !== 'agent' || subject.onBehalfOf !== (root.credentialSubject.onBehalfOf ?? root.issuer)) {
+        return refuse('a link under another is issued by an agent, on behalf of whoever issued the first link');
+      }
+      await this.assertDelegationDepth(root.issuer, parentChain.map((ancestor) => invokerOf(ancestor) ?? ''));
+    }
+    const evaluation = evaluateDelegationChain([...parentChain, hop]);
+    if (!evaluation.ok) return refuse(evaluation.reasons.join('; '));
+    await this.store(hop, invoker, [...subject.allowedAction], first ? undefined : subject.parentCapability, requestId, 'registered');
+    return { id: hop.id, stored: true };
   }
 
   /** The chain a stored hop sits on, root to leaf, by following `parentVcId`. */

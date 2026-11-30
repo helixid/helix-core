@@ -141,7 +141,7 @@ export { HelixRegistryInbox, MemoryPublishedStore, type PublishedEntry, type Pub
 export { HelixRegistryPublisher, describeRegistration, type PublishOutcome, type HelixRegistryPublisherOptions } from './services/registry/helix-registry.publisher.js';
 export { RegistryEntryRepository, type RegistryEntryRow } from './repositories/registry-entry.repository.js';
 export { default as vcRoutes, type VcRouteOptions } from './routes/vc/index.js';
-export { default as statusListRoutes, STATUS_ENTRY_REQUEST_TYP, type StatusListRouteOptions, type SignedEntryClaims } from './routes/status-list/index.js';
+export { default as statusListRoutes, STATUS_ENTRY_REQUEST_TYP, LINK_COPY_REQUEST_TYP, type StatusListRouteOptions, type SignedEntryClaims } from './routes/status-list/index.js';
 export { default as verifyRoutes } from './routes/verify/index.js';
 export { default as revocationRoutes } from './routes/revocations/index.js';
 export { default as eventRoutes } from './routes/events/index.js';

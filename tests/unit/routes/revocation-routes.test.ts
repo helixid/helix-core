@@ -23,7 +23,7 @@ import { RevocationService } from '../../../src/services/revocation/revocation.s
 import { InProcessSignalBus, RedisSignalBus, RevocationSignalPublisher, type RedisPubSubLike, type RevocationEvent } from '../../../src/services/revocation/signal-publisher.js';
 import revocationRoutes from '../../../src/routes/revocations/index.js';
 import eventRoutes from '../../../src/routes/events/index.js';
-import statusListRoutes, { STATUS_ENTRY_REQUEST_TYP } from '../../../src/routes/status-list/index.js';
+import statusListRoutes, { LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP } from '../../../src/routes/status-list/index.js';
 import { signRequest } from '../../../src/services/consent/signed-request.js';
 import { testDidDocument } from '../../utils/didDocuments.js';
 
@@ -50,7 +50,7 @@ interface Stack {
   identityId: string;
 }
 
-async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFor?: boolean; maxParamLength?: number; signedEntryClaims?: false } = {}): Promise<Stack> {
+async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFor?: boolean; maxParamLength?: number; signedEntryClaims?: false; storeLink?: (link: unknown, signerDid: string, requestId: string) => Promise<{ id: string; stored: boolean }> } = {}): Promise<Stack> {
   const repo = new VcRepository();
   const audit = new TestAuditTrail();
   const publisher = new StatusListPublisher({
@@ -81,7 +81,9 @@ async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFo
     prefix: '/v1/status-list',
     statusLists,
     adminApiKey: ADMIN,
-    ...(options.signedEntryClaims === false ? {} : { signedEntryClaims: { resolveDid: resolve, apiBaseUrl: API, mayClaim: (did: string) => did === ownerDid } }),
+    ...(options.signedEntryClaims === false
+      ? {}
+      : { signedEntryClaims: { resolveDid: resolve, apiBaseUrl: API, mayClaim: (did: string) => did === ownerDid, ...(options.storeLink === undefined ? {} : { storeLink: options.storeLink }) } }),
   });
   await app.register(revocationRoutes, {
     prefix: '/v1/revocations',
@@ -205,6 +207,34 @@ describe('status-list routes', () => {
     expect((await closed.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: { request: await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience) } })).statusCode).toBe(403);
     expect((await closed.app.inject({ method: 'POST', url: '/v1/status-list/entries', headers: { 'x-admin-api-key': ADMIN }, payload: { request: 'a.b.c' } })).statusCode).toBe(400);
     await closed.app.close();
+  });
+
+  it('takes the copy of a link from the agent that signed it, in a request it signs', async () => {
+    const audience = `${API}/v1/status-list/links`;
+    const seen: Array<{ link: unknown; signerDid: string }> = [];
+    const keeping = await stack({
+      storeLink: async (link, signerDid) => {
+        seen.push({ link, signerDid });
+        return { id: 'urn:zcap:1', stored: seen.length === 1 };
+      },
+    });
+    const send = async (jws: string) => keeping.app.inject({ method: 'POST', url: '/v1/status-list/links', payload: { request: jws } });
+    const link = { id: 'urn:zcap:1', issuer: ownerDid };
+    const first = await send(await signRequest({ link }, ownerSigner, LINK_COPY_REQUEST_TYP, audience));
+    expect([first.statusCode, first.json()]).toEqual([201, { id: 'urn:zcap:1', stored: true }]);
+    // Already kept: the same answer, as nothing new.
+    const again = await send(await signRequest({ link }, ownerSigner, LINK_COPY_REQUEST_TYP, audience));
+    expect([again.statusCode, again.json()]).toEqual([200, { id: 'urn:zcap:1', stored: false }]);
+    expect(seen).toEqual([{ link, signerDid: ownerDid }, { link, signerDid: ownerDid }]);
+    // A request of another kind, for another route, or unsigned, never reaches the store.
+    expect((await send(await signRequest({ link }, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience))).statusCode).toBe(400);
+    expect((await send(await signRequest({ link }, ownerSigner, LINK_COPY_REQUEST_TYP, `${API}/v1/status-list/entries`))).statusCode).toBe(400);
+    expect((await keeping.app.inject({ method: 'POST', url: '/v1/status-list/links', payload: { link } })).statusCode).toBe(400);
+    expect(seen).toHaveLength(2);
+    await keeping.app.close();
+    // A deployment that keeps no copies says so.
+    const none = await s.app.inject({ method: 'POST', url: '/v1/status-list/links', payload: { request: await signRequest({ link }, ownerSigner, LINK_COPY_REQUEST_TYP, audience) } });
+    expect(none.statusCode).toBe(503);
   });
 
   it('serves the list of an issuer whose list id is longer than 100 characters, with the router setting server.ts uses', async () => {

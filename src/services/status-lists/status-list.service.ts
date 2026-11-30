@@ -391,6 +391,15 @@ export class StatusListService {
     };
   }
 
+  /** Whether `entry` was handed out on `issuerDid`'s own list here: its list, and an index already claimed. */
+  async ownsEntry(issuerDid: string, entry: { statusListCredential: string; statusListIndex: string }): Promise<boolean> {
+    const listId = this.publisher.listIdOfUrl(entry.statusListCredential);
+    if (listId === undefined || listId !== this.publisher.listIdFor(issuerDid)) return false;
+    const index = Number(entry.statusListIndex);
+    const stored = await this.#repo.findStatusListById(listId);
+    return stored !== null && /^[0-9]+$/.test(String(entry.statusListIndex)) && index < stored.nextIndex;
+  }
+
   /** Revokes one credential (no cascade): F-1's `CredentialStatusStore.revokeVC`. */
   async revokeVC(vcId: string, requestId: string): Promise<{ vcId: string; revoked: true; revokedAt: string }> {
     const [record] = await this.revokeMany([vcId], { requestId });
