@@ -112,8 +112,8 @@ export type {
   CredentialVcRepository,
   IssueAttestationsInput,
   IssueHopInput,
-  IssueIdentityInput,
-  IssueRootHopInput,
+  IssueUserRootHopInput,
+  RevokedAgentCredentials,
   StoredCredential,
 } from './services/credentials/credential.service.js';
 export { CustodySigner } from './services/credentials/custody-signer.js';
@@ -141,8 +141,8 @@ export { HelixRegistryInbox, MemoryPublishedStore, type PublishedEntry, type Pub
 export { HelixRegistryPublisher, describeRegistration, type PublishOutcome, type HelixRegistryPublisherOptions } from './services/registry/helix-registry.publisher.js';
 export { RegistryEntryRepository, type RegistryEntryRow } from './repositories/registry-entry.repository.js';
 export { default as vcRoutes, type VcRouteOptions } from './routes/vc/index.js';
-export { default as statusListRoutes } from './routes/status-list/index.js';
-export { default as verifyRoutes, helixStatusListIssuers } from './routes/verify/index.js';
+export { default as statusListRoutes, STATUS_ENTRY_REQUEST_TYP, LINK_COPY_REQUEST_TYP, type StatusListRouteOptions, type SignedEntryClaims } from './routes/status-list/index.js';
+export { default as verifyRoutes } from './routes/verify/index.js';
 export { default as revocationRoutes } from './routes/revocations/index.js';
 export { default as eventRoutes } from './routes/events/index.js';
 export type { VerifyRouteOptions } from './routes/verify/index.js';
@@ -179,7 +179,7 @@ export { default as serviceProviderRoutes } from './routes/service-provider/inde
 export type { ServiceProviderAction, ServiceProviderRouteOptions } from './routes/service-provider/index.js';
 // KYA-OS story L3-H: the root delegation signed by the user's did:key at consent.
 export { default as consentRoutes, readCookie, type ConsentRouteOptions } from './routes/consent/index.js';
-export { ConsentService, readUnsignedGrant, CONSENT_PAGE_COOKIE, DEFAULT_CONSENT_REQUEST_TTL_SECONDS, DEFAULT_MAX_CONSENT_WINDOW_SECONDS } from './services/consent/consent.service.js';
+export { ConsentService, readUnsignedGrant, chosenScopes, CONSENT_PAGE_COOKIE, CONSENT_WITHDRAWN_REASON, DEFAULT_CONSENT_REQUEST_TTL_SECONDS, DEFAULT_MAX_CONSENT_WINDOW_SECONDS } from './services/consent/consent.service.js';
 export type {
   ApprovedConsent,
   ConsentPage,
@@ -188,14 +188,15 @@ export type {
   ConsentServiceInfo,
   ConsentServiceOptions,
   CreatedConsentRequest,
-  RenewedHop,
   WithdrawnConsent,
 } from './services/consent/consent.service.js';
-export { UserKeyService, serviceUserRefOf, ORPHAN_USER_KEY_MS } from './services/consent/user-key.service.js';
-export type { UserKeyServiceOptions, UserKeyRepository } from './services/consent/user-key.service.js';
+export { UserKeyService, serviceUserRefOf, userKeyGrantsFrom, ORPHAN_USER_KEY_MS } from './services/consent/user-key.service.js';
+export type { UserKeyServiceOptions, UserKeyRepository, UserKeyGrant } from './services/consent/user-key.service.js';
+export { CONSENT_DURATIONS, CONSENT_WINDOW_CHOICE, consentDurationChoices, chosenValidUntil } from './services/consent/duration.js';
+export type { ConsentDurationChoice } from './services/consent/duration.js';
 export {
   CONSENT_REQUEST_TYP,
-  CONSENT_RENEWAL_TYP,
+  CONSENT_LOOKUP_TYP,
   CONSENT_WITHDRAWAL_TYP,
   SIGNED_REQUEST_SKEW_SECONDS,
   MemoryJtiStore,
@@ -203,9 +204,7 @@ export {
   verifySignedRequest,
 } from './services/consent/signed-request.js';
 export type { JtiStore, SignedRequestClaims, SignedRequestOptions } from './services/consent/signed-request.js';
-export { consentServiceDirectory, consentAgentScopes } from './services/consent/directory.js';
-export { actsOnUserConsent } from './services/consent/acts-on-user-consent.js';
-export type { ActsOnUserConsentDeps } from './services/consent/acts-on-user-consent.js';
+export { consentServiceDirectory, consentAgentScopes, consentAgentName } from './services/consent/directory.js';
 export type { ServiceDirectorySources } from './services/consent/directory.js';
 export { ConsentRepository, CONSENT_REQUEST_STATUSES } from './repositories/consent.repository.js';
 export type {
@@ -213,8 +212,6 @@ export type {
   ConsentRequestRow,
   ConsentRequestStatus,
   UnsignedRootGrant,
-  UserConsentRow,
   UserKeyRow,
 } from './repositories/consent.repository.js';
 export { CONSENT_SQLITE_DDL } from './repositories/drivers/consent.drivers.js';
-export type { CredentialCardOptions } from './services/entity-card/entity-card.source.js';

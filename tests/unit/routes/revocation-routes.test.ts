@@ -23,7 +23,8 @@ import { RevocationService } from '../../../src/services/revocation/revocation.s
 import { InProcessSignalBus, RedisSignalBus, RevocationSignalPublisher, type RedisPubSubLike, type RevocationEvent } from '../../../src/services/revocation/signal-publisher.js';
 import revocationRoutes from '../../../src/routes/revocations/index.js';
 import eventRoutes from '../../../src/routes/events/index.js';
-import statusListRoutes from '../../../src/routes/status-list/index.js';
+import statusListRoutes, { LINK_COPY_REQUEST_TYP, STATUS_ENTRY_REQUEST_TYP } from '../../../src/routes/status-list/index.js';
+import { signRequest } from '../../../src/services/consent/signed-request.js';
 import { testDidDocument } from '../../utils/didDocuments.js';
 
 const API = 'https://api.helix.test';
@@ -46,10 +47,10 @@ interface Stack {
   statusLists: StatusListService;
   signals: RevocationSignalPublisher;
   revocations: RevocationService;
-  identityId: string;
+  credentialId: string;
 }
 
-async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFor?: boolean; maxParamLength?: number } = {}): Promise<Stack> {
+async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFor?: boolean; maxParamLength?: number; signedEntryClaims?: false; storeLink?: (link: unknown, signerDid: string, requestId: string) => Promise<{ id: string; stored: boolean }> } = {}): Promise<Stack> {
   const repo = new VcRepository();
   const audit = new TestAuditTrail();
   const publisher = new StatusListPublisher({
@@ -63,20 +64,40 @@ async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFo
   const statusLists = new StatusListService({ publisher, repo, audit, signals });
   const revocations = new RevocationService({ repo, statusLists, resolveDid: resolve, audience: `${API}/v1/revocations` });
   const entry = await statusLists.statusEntryFor(helixDid);
-  const identityId = 'urn:uuid:identity-1';
+  // A link Helix signed under a first link the owner signed: the owner, an ancestor issuer, may revoke it.
+  const rootEntry = await statusLists.statusEntryFor(helixDid);
   await repo.createVc({
-    vcId: identityId,
+    vcId: 'urn:zcap:root-1',
+    subjectDid: helixDid,
+    subjectType: 'agent',
+    statusListIndex: Number(rootEntry.statusListIndex),
+    expiresAt: null,
+    issuerDid: ownerDid,
+    vcType: 'DelegationCredential',
+    vcJson: { type: ['VerifiableCredential', 'DelegationCredential'], issuer: ownerDid, credentialSubject: { invoker: helixDid }, credentialStatus: rootEntry },
+  });
+  const credentialId = 'urn:zcap:link-1';
+  await repo.createVc({
+    vcId: credentialId,
     subjectDid: 'did:key:z6MkAgent',
     subjectType: 'agent',
     statusListIndex: Number(entry.statusListIndex),
     expiresAt: null,
     issuerDid: helixDid,
-    vcType: 'AgentIdentityCredential',
-    vcJson: { type: ['VerifiableCredential', 'AgentIdentityCredential'], issuer: helixDid, credentialSubject: { id: 'did:key:z6MkAgent', responsibleParty: ownerDid }, credentialStatus: entry },
+    vcType: 'DelegationCredential',
+    parentVcId: 'urn:zcap:root-1',
+    vcJson: { type: ['VerifiableCredential', 'DelegationCredential'], issuer: helixDid, credentialSubject: { invoker: 'did:key:z6MkAgent' }, credentialStatus: entry },
   });
   const app = Fastify({ logger: false, ...(options.maxParamLength === undefined ? {} : { routerOptions: { maxParamLength: options.maxParamLength } }) });
   app.setErrorHandler(errorHandler);
-  await app.register(statusListRoutes, { prefix: '/v1/status-list', statusLists, adminApiKey: ADMIN });
+  await app.register(statusListRoutes, {
+    prefix: '/v1/status-list',
+    statusLists,
+    adminApiKey: ADMIN,
+    ...(options.signedEntryClaims === false
+      ? {}
+      : { signedEntryClaims: { resolveDid: resolve, apiBaseUrl: API, mayClaim: (did: string) => did === ownerDid, ...(options.storeLink === undefined ? {} : { storeLink: options.storeLink }) } }),
+  });
   await app.register(revocationRoutes, {
     prefix: '/v1/revocations',
     revocations,
@@ -86,7 +107,7 @@ async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFo
   await app.register(eventRoutes, { prefix: '/v1/events', signals, adminApiKey: ADMIN, ...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }) });
   if (options.listen) await app.listen({ port: 0, host: '127.0.0.1' });
   else await app.ready();
-  return { app, repo, statusLists, signals, revocations, identityId };
+  return { app, repo, statusLists, signals, revocations, credentialId };
 }
 
 const apps: FastifyInstance[] = [];
@@ -102,17 +123,17 @@ describe('POST /v1/revocations', () => {
   });
 
   it('accepts a request the revoker signed, with no API key', async () => {
-    const request = await s.revocations.signRequest(s.identityId, ownerSigner);
+    const request = await s.revocations.signRequest(s.credentialId, ownerSigner);
     const res = await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { request } });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ credentialId: s.identityId, revoker: ownerDid, revoked: [s.identityId] });
-    const again = await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { request: await s.revocations.signRequest(s.identityId, ownerSigner) } });
+    expect(res.json()).toEqual({ credentialId: s.credentialId, revoker: ownerDid, revoked: [s.credentialId] });
+    const again = await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { request: await s.revocations.signRequest(s.credentialId, ownerSigner) } });
     expect(again.statusCode).toBe(409);
   });
 
   it('signs for a custodial revoker with the admin API key, and refuses without it', async () => {
-    expect((await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { credentialId: s.identityId, revoker: ownerDid } })).statusCode).toBe(403);
-    const res = await s.app.inject({ method: 'POST', url: '/v1/revocations', headers: { 'x-admin-api-key': ADMIN }, payload: { credentialId: s.identityId, revoker: ownerDid } });
+    expect((await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { credentialId: s.credentialId, revoker: ownerDid } })).statusCode).toBe(403);
+    const res = await s.app.inject({ method: 'POST', url: '/v1/revocations', headers: { 'x-admin-api-key': ADMIN }, payload: { credentialId: s.credentialId, revoker: ownerDid } });
     expect(res.statusCode).toBe(200);
     expect(res.json().revoker).toBe(ownerDid);
   });
@@ -124,7 +145,7 @@ describe('POST /v1/revocations', () => {
     expect((await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { request: 'x.y.z' } })).json().error.code).toBe(ErrorCode.REVOCATION_REQUEST_INVALID);
     const plain = await stack({ signerFor: false });
     apps.push(plain.app);
-    const res = await plain.app.inject({ method: 'POST', url: '/v1/revocations', headers: { 'x-admin-api-key': ADMIN }, payload: { credentialId: plain.identityId, revoker: ownerDid } });
+    const res = await plain.app.inject({ method: 'POST', url: '/v1/revocations', headers: { 'x-admin-api-key': ADMIN }, payload: { credentialId: plain.credentialId, revoker: ownerDid } });
     expect(res.json().error.message).toMatch(/signs for no revoker/);
   });
 });
@@ -167,6 +188,66 @@ describe('status-list routes', () => {
     expect(entry.statusCode).toBe(201);
     expect(entry.json()).toMatchObject({ type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '0', statusListCredential: `${API}/v1/status-list/${statusListIdFor(ownerDid, helixDid)}` });
     expect((await s.app.inject({ method: 'POST', url: '/v1/status-list/entries', headers: { 'x-admin-api-key': ADMIN }, payload: { issuer: 'nope' } })).statusCode).toBe(400);
+  });
+
+  it('hands an agent an entry on its own list for a request it signs, and nobody an entry on another\'s', async () => {
+    const audience = `${API}/v1/status-list/entries`;
+    const claim = async (jws: string) => s.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: { request: jws } });
+    const first = await claim(await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience));
+    expect(first.statusCode).toBe(201);
+    const list = `${API}/v1/status-list/${statusListIdFor(ownerDid, helixDid)}`;
+    expect(first.json()).toMatchObject({ type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '0', statusListCredential: list });
+    // The entry is always on the signer's own list, whatever else the request names.
+    const second = await claim(await signRequest({ issuer: helixDid }, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience));
+    expect(second.json()).toMatchObject({ statusListIndex: '1', statusListCredential: list });
+    // A DID this deployment does not know as an agent keeps no list here.
+    const stranger = await claim(await signRequest({}, helixSigner, STATUS_ENTRY_REQUEST_TYP, audience));
+    expect(stranger.statusCode).toBe(403);
+    expect(stranger.json().error.code).toBe(ErrorCode.REVOCATION_FORBIDDEN);
+    // Another kind of request, another route's request, a request used twice, or one signed by another key.
+    expect((await claim(await signRequest({}, ownerSigner, 'kya-os-revocation+jwt', audience))).statusCode).toBe(400);
+    expect((await claim(await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, `${API}/v1/revocations`))).statusCode).toBe(400);
+    const once = await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience);
+    expect((await claim(once)).statusCode).toBe(201);
+    expect((await claim(once)).statusCode).toBe(400);
+    const forged = await signRequest({}, { ...helixSigner, did: ownerDid, kid: ownerSigner.kid, sign: (data: Uint8Array) => helixSigner.sign(data) }, STATUS_ENTRY_REQUEST_TYP, audience);
+    expect((await claim(forged)).statusCode).toBeGreaterThanOrEqual(400);
+    // Both forms at once, or neither, is not a request.
+    expect((await s.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: { issuer: ownerDid, request: once } })).statusCode).toBe(400);
+    expect((await s.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: {} })).statusCode).toBe(400);
+    // A deployment that does not take signed claims asks for the admin key.
+    const closed = await stack({ signedEntryClaims: false });
+    expect((await closed.app.inject({ method: 'POST', url: '/v1/status-list/entries', payload: { request: await signRequest({}, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience) } })).statusCode).toBe(403);
+    expect((await closed.app.inject({ method: 'POST', url: '/v1/status-list/entries', headers: { 'x-admin-api-key': ADMIN }, payload: { request: 'a.b.c' } })).statusCode).toBe(400);
+    await closed.app.close();
+  });
+
+  it('takes the copy of a link from the agent that signed it, in a request it signs', async () => {
+    const audience = `${API}/v1/status-list/links`;
+    const seen: Array<{ link: unknown; signerDid: string }> = [];
+    const keeping = await stack({
+      storeLink: async (link, signerDid) => {
+        seen.push({ link, signerDid });
+        return { id: 'urn:zcap:1', stored: seen.length === 1 };
+      },
+    });
+    const send = async (jws: string) => keeping.app.inject({ method: 'POST', url: '/v1/status-list/links', payload: { request: jws } });
+    const link = { id: 'urn:zcap:1', issuer: ownerDid };
+    const first = await send(await signRequest({ link }, ownerSigner, LINK_COPY_REQUEST_TYP, audience));
+    expect([first.statusCode, first.json()]).toEqual([201, { id: 'urn:zcap:1', stored: true }]);
+    // Already kept: the same answer, as nothing new.
+    const again = await send(await signRequest({ link }, ownerSigner, LINK_COPY_REQUEST_TYP, audience));
+    expect([again.statusCode, again.json()]).toEqual([200, { id: 'urn:zcap:1', stored: false }]);
+    expect(seen).toEqual([{ link, signerDid: ownerDid }, { link, signerDid: ownerDid }]);
+    // A request of another kind, for another route, or unsigned, never reaches the store.
+    expect((await send(await signRequest({ link }, ownerSigner, STATUS_ENTRY_REQUEST_TYP, audience))).statusCode).toBe(400);
+    expect((await send(await signRequest({ link }, ownerSigner, LINK_COPY_REQUEST_TYP, `${API}/v1/status-list/entries`))).statusCode).toBe(400);
+    expect((await keeping.app.inject({ method: 'POST', url: '/v1/status-list/links', payload: { link } })).statusCode).toBe(400);
+    expect(seen).toHaveLength(2);
+    await keeping.app.close();
+    // A deployment that keeps no copies says so.
+    const none = await s.app.inject({ method: 'POST', url: '/v1/status-list/links', payload: { request: await signRequest({ link }, ownerSigner, LINK_COPY_REQUEST_TYP, audience) } });
+    expect(none.statusCode).toBe(503);
   });
 
   it('serves the list of an issuer whose list id is longer than 100 characters, with the router setting server.ts uses', async () => {

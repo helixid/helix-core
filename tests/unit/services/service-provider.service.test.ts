@@ -4,7 +4,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TestAuditTrail } from '../../utils/TestAuditTrail.js';
 import {
-  AgentActiveCredentialNotFoundError,
   DelegateeNotAnAgentError,
   buildDIDDocument,
 } from '../../../src/core/index.js';
@@ -42,19 +41,11 @@ describe('ServiceProviderService', () => {
     };
     audit = new TestAuditTrail();
     service = new ServiceProviderService(didService, vcService, services, didKeys, keyCustody, audit);
-    // What onboarding leaves the agent with (story F-1): an identity
-    // credential and one capability attestation per scope. The attested
+    // What onboarding leaves the agent with (story F-1): one capability
+    // attestation per scope, and no identity credential. The attested
     // capabilities are what any consent to it may grant.
     vcService.setActiveVCs(agentCredentials(['read:calendar', 'a', 'b', 'x']));
   });
-
-  function identity(): Record<string, unknown> {
-    return {
-      id: 'urn:uuid:identity',
-      type: ['VerifiableCredential', 'AgentIdentityCredential'],
-      credentialSubject: { id: 'did:key:zAgent', name: 'agent', responsibleParty: 'did:key:zOwner' },
-    };
-  }
 
   function attestation(capability: string): Record<string, unknown> {
     return {
@@ -65,7 +56,7 @@ describe('ServiceProviderService', () => {
   }
 
   function agentCredentials(scopes: string[]): Array<Record<string, unknown>> {
-    return [identity(), ...scopes.map(attestation)];
+    return scopes.map(attestation);
   }
 
   async function onboardedAgent(): Promise<string> {
@@ -144,27 +135,21 @@ describe('ServiceProviderService', () => {
       expect(await service.getAgentScopes(agentDid)).toEqual({ agentDid, scopes: ['read:calendar', 'a', 'b', 'x'] });
       // A repeated capability counts once; an attestation naming no capability counts for nothing.
       const unnamed = { ...attestation('ignored'), credentialSubject: { id: 'did:key:zAgent' } };
-      vcService.setActiveVCs([identity(), attestation('b'), attestation('a'), attestation('b'), unnamed]);
+      vcService.setActiveVCs([attestation('b'), attestation('a'), attestation('b'), unnamed]);
       expect(await service.getAgentScopes(agentDid)).toEqual({ agentDid, scopes: ['b', 'a'] });
     });
 
-    it('an identity credential with no attestations has no scopes', async () => {
+    it('an agent with no active attestation (a revoked agent: they are all revoked) has no scopes, and needs no identity credential', async () => {
       const agentDid = await onboardedAgent();
-      vcService.setActiveVCs([identity()]);
+      vcService.setActiveVC(null);
       expect(await service.getAgentScopes(agentDid)).toEqual({ agentDid, scopes: [] });
+      vcService.setActiveVCs([attestation('a')]);
+      expect(await service.getAgentScopes(agentDid)).toEqual({ agentDid, scopes: ['a'] });
     });
 
     it('refuses a DID this server did not onboard as an agent, and a non-DID', async () => {
       await expect(service.getAgentScopes('did:key:zStranger')).rejects.toBeInstanceOf(DelegateeNotAnAgentError);
       await expect(service.getAgentScopes('alice')).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
-    });
-
-    it('refuses an agent with no active identity credential', async () => {
-      const agentDid = await onboardedAgent();
-      vcService.setActiveVC(null);
-      await expect(service.getAgentScopes(agentDid)).rejects.toBeInstanceOf(AgentActiveCredentialNotFoundError);
-      vcService.setActiveVCs([attestation('a')]);
-      await expect(service.getAgentScopes(agentDid)).rejects.toBeInstanceOf(AgentActiveCredentialNotFoundError);
     });
   });
 

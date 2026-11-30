@@ -1,7 +1,7 @@
 // Copyright 2026 DgVerse LLP
-// KYA-OS story L3-H point 8: the user key lifecycle. One key per (service, user) per consent cycle, kept
-// while any consent may still renew or any hop it signed is alive, then crypto-shredded: the private half is
-// destroyed; the DID string, the hops, the consent record and the audit history stay.
+// The user key lifecycle. One key per (service, user) per consent cycle, kept until the last grant it
+// signed has ended, then crypto-shredded: the private half is destroyed; the DID string, the grants and
+// the audit history stay.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ErrorCode, KeyStoreSigner, verifyDelegationHop, type KeyStore } from '../../../../src/core/index.js';
 import { ConsentRepository } from '../../../../src/repositories/consent.repository.js';
@@ -15,7 +15,7 @@ afterEach(() => {
 describe('UserKeyService', () => {
   it('needs a KeyStore that can generate a did:key', () => {
     const keyStore = { generate: vi.fn(), sign: vi.fn(), publicJwk: vi.fn(), shred: vi.fn(), list: vi.fn() } as unknown as KeyStore;
-    expect(() => new UserKeyService({ repo: new ConsentRepository(), keyStore })).toThrow(/generateDidKey/);
+    expect(() => new UserKeyService({ repo: new ConsentRepository(), keyStore, grantsOf: async () => [] })).toThrow(/generateDidKey/);
   });
 
   it('names a service user by a digest of (service DID, user id), never the id', () => {
@@ -49,25 +49,21 @@ describe('UserKeyService', () => {
 });
 
 describe('shredExpiredUserKeys (crypto-shredding)', () => {
-  it('keeps the key while the window is open, shreds it once the window ended and the last hop expired', async () => {
+  it('keeps the key while a grant it signed is still valid, and shreds it once the last has ended', async () => {
     const world = consentWorld();
-    const { approved } = await world.consentTo({ hopLifetimeSeconds: 60, grant: world.grant({ windowSeconds: 120 }) });
+    const { approved } = await world.consentTo({ grant: world.grant({ windowSeconds: 120 }) });
     const did = approved.hop.issuer;
-    world.advance(61); // the hop expired, but the window still allows a renewal
+    world.advance(61);
     expect(await world.userKeys.shredExpiredUserKeys()).toEqual([]);
-    world.advance(30);
-    const renewed = await world.consent.renewHop(await world.renewalJws({ consentId: approved.consentId }), 'r');
-    world.advance(30); // the window ended (121 s); the renewed hop lives until 120 s... already past it
-    expect(Date.parse(renewed.hop.validUntil)).toBeLessThanOrEqual(world.now());
+    world.advance(60); // 121 s: the grant ended at 120 s
     expect(await world.userKeys.shredExpiredUserKeys()).toEqual([did]);
-    // Gone: the private half; kept: the DID string, the hops, the consent record, the audit history.
+    // Gone: the private half; kept: the DID string, the grant, the audit history.
     const [wrapped] = await world.keyTable.list(did);
     expect(wrapped).toMatchObject({ ciphertext: '', nonce: '' });
     expect(wrapped!.shreddedAt).not.toBeNull();
     const signer = world.userKeys.signerOf((await world.repo.findUserKey(did))!);
     await expect(signer.sign(new Uint8Array([1]))).rejects.toMatchObject({ code: ErrorCode.KEY_STORE_KEY_SHREDDED });
     expect((await world.repo.findUserKey(did))!.shreddedAt).not.toBeNull();
-    expect((await world.repo.findConsent(approved.consentId))!.userDid).toBe(did);
     expect(await world.vcRepo.findByVcId(approved.hop.id)).not.toBeNull();
     expect(await verifyDelegationHop(approved.hop, world.resolve)).toMatchObject({ ok: true });
     const shredEvent = world.audit.ofType('configuration.changed').find((event) => event.action.name === 'user_key_shredded');
@@ -78,9 +74,9 @@ describe('shredExpiredUserKeys (crypto-shredding)', () => {
     expect(next.approved.hop.issuer).not.toBe(did);
   });
 
-  it('after a withdrawal keeps the key until every revoked hop has expired, so its list stays signed', async () => {
+  it('after a withdrawal keeps the key until the revoked grant would have ended, so its list stays signed', async () => {
     const world = consentWorld();
-    const { approved } = await world.consentTo({ hopLifetimeSeconds: 300 });
+    const { approved } = await world.consentTo({}, SERVICE.signer, 'once');
     await world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'r');
     expect(await world.userKeys.shredExpiredUserKeys()).toEqual([]);
     expect(await world.bitOf(approved.hop)).toEqual({ issuer: approved.hop.issuer, bit: true });
@@ -88,10 +84,10 @@ describe('shredExpiredUserKeys (crypto-shredding)', () => {
     expect(await world.userKeys.shredExpiredUserKeys()).toEqual([approved.hop.issuer]);
   });
 
-  it('keeps a key while any consent of the cycle is open', async () => {
+  it('keeps a key while any grant of the cycle is still valid', async () => {
     const world = consentWorld();
-    const short = await world.consentTo({ hopLifetimeSeconds: 10, grant: world.grant({ windowSeconds: 20 }) });
-    await world.consentTo({ hopLifetimeSeconds: 10, grant: world.grant({ scopes: ['orders:write'], windowSeconds: 3600 }) });
+    const short = await world.consentTo({ grant: world.grant({ windowSeconds: 20 }) });
+    await world.consentTo({ grant: world.grant({ scopes: ['orders:write'], windowSeconds: 3600 }) });
     world.advance(30);
     expect(await world.userKeys.shredExpiredUserKeys()).toEqual([]);
     world.advance(3600);
@@ -139,7 +135,7 @@ describe('shredExpiredUserKeys (crypto-shredding)', () => {
     await Promise.resolve();
     expect(error).toHaveBeenCalledWith('AUDIT_RECORD_FAILED', 'sink down');
     error.mockRestore();
-    const silent = new UserKeyService({ repo: world.repo, keyStore: world.keyStore });
+    const silent = new UserKeyService({ repo: world.repo, keyStore: world.keyStore, grantsOf: async () => [] });
     expect((await silent.keyFor(SERVICE.did, 'ref-c')).did).toMatch(/^did:key:/);
   });
 

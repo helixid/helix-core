@@ -40,11 +40,15 @@ const STYLE = `
   header img { width: 40px; height: 40px; border-radius: 8px; }
   h1 { font-size: 20px; margin: 0; }
   ul { padding-left: 20px; }
+  ul.scopes { list-style: none; padding-left: 0; }
   code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
   pre { white-space: pre-wrap; background: #f6f7f9; padding: 12px; border-radius: 8px; }
   .actions { display: flex; gap: 12px; margin-top: 20px; }
   button { font-size: 15px; padding: 10px 18px; border-radius: 8px; border: 1px solid #c9ced6; background: #fff; cursor: pointer; }
   button.approve { background: #1f6feb; color: #fff; border-color: #1f6feb; }
+  fieldset { border: 1px solid #e3e6ea; border-radius: 8px; margin: 16px 0 0; padding: 12px 16px; }
+  legend { font-weight: 600; padding: 0 4px; }
+  label.choice { display: block; padding: 4px 0; }
   .muted { color: #5b636e; font-size: 13px; }
 `;
 
@@ -56,21 +60,41 @@ function shell(title: string, body: string): string {
 export function renderConsentPage(page: ConsentPage, actionBase: string): string {
   const { request } = page;
   const logo = request.display?.logoUrl;
-  const scopes = request.grant.allowedAction.map((scope) => `<li><code>${escapeHtml(scope)}</code></li>`).join('');
-  const form = (path: string, label: string, extra: string, cls: string): string =>
-    `<form method="post" action="${escapeHtml(`${actionBase}/${path}`)}">` +
-    `<input type="hidden" name="pageToken" value="${escapeHtml(page.pageToken)}">${extra}` +
-    `<button type="submit" class="${cls}" data-testid="consent-${path}">${escapeHtml(label)}</button></form>`;
+  // Ticked to start with; the user unticks what the agent should not get. They belong to the Allow form.
+  const scopes = request.grant.allowedAction
+    .map(
+      (scope) =>
+        `<li><label class="choice"><input type="checkbox" name="scope" value="${escapeHtml(scope)}" form="consent-approve-form" checked data-testid="consent-scope-${escapeHtml(scope)}"> ` +
+        `<code>${escapeHtml(scope)}</code></label></li>`,
+    )
+    .join('');
+  // `form` ties each button to its own form, so the two sit side by side while the choices belong to Allow only.
+  const form = (path: string, extra: string): string =>
+    `<form method="post" id="consent-${path}-form" action="${escapeHtml(`${actionBase}/${path}`)}">` +
+    `<input type="hidden" name="pageToken" value="${escapeHtml(page.pageToken)}">${extra}</form>`;
+  const button = (path: string, label: string, cls: string): string =>
+    `<button type="submit" form="consent-${path}-form" class="${cls}" data-testid="consent-${path}">${escapeHtml(label)}</button>`;
+  // No choice is made for the user: the browser asks for one before Allow is sent (and the server refuses without).
+  const durations = page.durations
+    .map(
+      (choice) =>
+        `<label class="choice"><input type="radio" name="duration" value="${escapeHtml(choice.value)}" required data-testid="consent-duration-${escapeHtml(choice.value)}"> ` +
+        `${escapeHtml(choice.label)}</label>`,
+    )
+    .join('');
   return shell(
     `${page.serviceName}: allow ${page.agentName}?`,
     `<header>${logo === undefined ? '' : `<img src="${escapeHtml(logo)}" alt="">`}<h1 data-testid="consent-title">${escapeHtml(page.serviceName)}</h1></header>` +
       `<p><strong data-testid="consent-agent">${escapeHtml(page.agentName)}</strong> asks to act for you at <strong>${escapeHtml(page.serviceName)}</strong> with:</p>` +
-      `<ul data-testid="consent-scopes">${scopes}</ul>` +
-      `<p>Until <strong data-testid="consent-window">${escapeHtml(request.grant.validUntil)}</strong>. Access renews automatically inside this window; you can withdraw it at ${escapeHtml(page.serviceName)} at any time.</p>` +
-      `<details><summary class="muted">The exact grant you sign</summary><pre data-testid="consent-grant">${escapeHtml(JSON.stringify(request.grant, null, 2))}</pre>` +
+      `<ul class="scopes" data-testid="consent-scopes">${scopes}</ul>` +
+      `<p>Untick anything you do not want to allow. ${escapeHtml(page.serviceName)} asks for this until <strong data-testid="consent-window">${escapeHtml(request.grant.validUntil)}</strong> at the latest. ` +
+      `You choose how long; when that time ends you are asked again. You can withdraw it at any time, at ${escapeHtml(page.serviceName)} or by telling ${escapeHtml(page.agentName)}.</p>` +
+      `<details><summary class="muted">What ${escapeHtml(page.serviceName)} asks for, in full</summary><pre data-testid="consent-grant">${escapeHtml(JSON.stringify(request.grant, null, 2))}</pre>` +
       `<p class="muted">Agent <code>${escapeHtml(request.agentDid)}</code><br>Service <code>${escapeHtml(request.serviceDid)}</code><br>Digest <code>${escapeHtml(request.grantDigest)}</code></p></details>` +
-      `<p class="muted">Approving signs this grant with a key Helix keeps for you at this service only; the service itself cannot sign for you.</p>` +
-      `<div class="actions">${form('approve', 'Allow', `<input type="hidden" name="grantDigest" value="${escapeHtml(request.grantDigest)}">`, 'approve')}${form('deny', 'Decline', '', 'deny')}</div>`,
+      `<p class="muted">Allowing signs a grant for what you left ticked, for as long as you chose, with a key Helix keeps for you at this service only; the service itself cannot sign for you.</p>` +
+      form('approve', `<input type="hidden" name="grantDigest" value="${escapeHtml(request.grantDigest)}"><fieldset data-testid="consent-durations"><legend>Allow for</legend>${durations}</fieldset>`) +
+      form('deny', '') +
+      `<div class="actions">${button('approve', 'Allow', 'approve')}${button('deny', 'Decline', 'deny')}</div>`,
   );
 }
 

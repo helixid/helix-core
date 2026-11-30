@@ -55,8 +55,8 @@ import type { HopReissueResult } from './hop-reissue.js';
 /** Who did it: `admin` for the admin key, `account:<id>` in the hosted build, `enrollment-token` for `helix init`, `system` for the re-check. */
 export type CustodyActor = string;
 
-/** Why custodial signing was refused: the subject is self-custody, or the kid is not an active Helix-held key. */
-export type CustodialSigningRefusal = 'custody_self' | 'key_not_active' | 'identity_revoked' | 'did_deactivated';
+/** Why custodial signing was refused: the subject is self-custody, the kid is not an active Helix-held key, or the subject's DID is deactivated. */
+export type CustodialSigningRefusal = 'custody_self' | 'key_not_active' | 'did_deactivated';
 
 /**
  * Receives each `configurationDigest` with the value it commits (who asked,
@@ -132,7 +132,7 @@ export class CustodyAudit {
     this.configurationChanged('activated', { requestId, actor, subjectType, did }, facts);
   }
 
-  /** The onboarding event the agent service records for an onboarded agent, naming its identity credential. */
+  /** The onboarding event the agent service records for an onboarded agent, naming its first capability attestation when it has one. */
   agentOnboarded(event: { requestId: string; agentDid: string; credentialId?: string | undefined }): void {
     this.record({
       eventType: 'credential.verified',
@@ -146,6 +146,12 @@ export class CustodyAudit {
         ...(event.credentialId !== undefined ? { consentRef: event.credentialId } : {}),
       },
     });
+  }
+
+  /** An agent revoked: how many attestations and links were revoked, and whether its DID was deactivated, committed. */
+  agentRevoked(event: Base & { attestations: number; links: number; didDeactivated: boolean }): void {
+    const { requestId, actor, subjectType, did, ...facts } = event;
+    this.configurationChanged('agent_revoked', { requestId, actor, subjectType, did }, facts);
   }
 
   /**
@@ -172,8 +178,8 @@ export class CustodyAudit {
   /**
    * A compromised key revoked (story C-E points 5 and 8): `key.rotated`
    * naming the revoked kid as previous signer and the current one as next,
-   * action `key_revoked`; the sequence, the hops revoked and the card's new
-   * backing credential are committed.
+   * action `key_revoked`; the sequence, the hops revoked and the custody
+   * record's credential id are committed.
    */
   keyCompromised(event: Base & { oldKid: string; newKid: string; rotationSequence: number; location: 'self' | 'helix'; revokedHops: number; credentialVcId: string | null }): void {
     const { requestId, did, oldKid, newKid, ...facts } = event;

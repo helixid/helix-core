@@ -1,4 +1,4 @@
-import type { SignedCapabilityAttestation, SignedIdentityCredential } from '../../core/index.js';
+import type { SignedCapabilityAttestation } from '../../core/index.js';
 
 export interface EnrollmentTokenResult {
   token: string;
@@ -14,23 +14,22 @@ export interface ChallengeResult {
 }
 
 /**
- * KYA-OS story F-1: onboarding issues the split credential set. `vc` and
- * `vcId` are the identity credential; `attestations` one per scope.
+ * KYA-OS story F-1: onboarding issues one capability attestation per scope,
+ * each carrying the agent's delegation depth limit. The agent has no identity
+ * credential (Harish, 2026-11-30). `vcId` is the first attestation's id,
+ * absent when the agent has no scopes.
  */
 export interface OnboardVerifyResult {
   agentDid: string;
-  vc: Record<string, unknown>;
   hederaTransactionId: string;
-  vcId: string;
-  identity: SignedIdentityCredential;
+  vcId?: string;
   attestations: SignedCapabilityAttestation[];
 }
 
 export interface OnboardWithCustodyResult {
   agentDid: string;
-  /** The identity credential's id. */
-  vcId: string;
-  identity: SignedIdentityCredential;
+  /** The first capability attestation's id; absent when the agent has no scopes. */
+  vcId?: string;
   attestations: SignedCapabilityAttestation[];
 }
 
@@ -47,6 +46,8 @@ export interface IAgentService {
       requestedScopes: string[];
       requestedDomains?: string[];
       expiry?: number | null;
+      /** 0 to 5, default 0; written into every base visa the redeemed agent gets. */
+      maxDelegationDepth?: number;
     },
     requestId: string,
   ): Promise<EnrollmentTokenResult>;
@@ -57,10 +58,9 @@ export interface IAgentService {
   processOnboardVerify(
     input: { challengeId: string; signature: string; didCreateSignature?: string },
     requestId: string,
-    options?: { ownerDid?: string },
   ): Promise<OnboardVerifyResult>;
   onboardWithCustody(
-    input: { enrollmentToken: string; domains?: string[]; expiry?: number; ownerDid?: string },
+    input: { enrollmentToken: string; domains?: string[]; expiry?: number },
     requestId: string,
   ): Promise<OnboardWithCustodyResult>;
   issueUserChallenge(

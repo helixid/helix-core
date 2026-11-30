@@ -189,9 +189,10 @@ paths:
         private key (never sent to the API) and submits the signature to
         /v1/vcs/grant/finalize. The returned token expires after 5 minutes
         and is single-use. (Delegation used to follow this same
-        prepare/finalize pattern over HTTP; that route was removed when
-        agent self-custody was retired -- delegation is now server-custody,
-        via POST /v1/agents/{did}/delegate.) The SP
+        prepare/finalize pattern over HTTP; that route is gone -- a
+        delegation chain starts with a user's grant signed at consent or a
+        hand-off an agent signs itself, and further links are added through
+        POST /v1/grants/{id}/hops.) The SP
         continues to own status list storage — this endpoint only builds the
         unsigned payload and claims a status list index.
       requestBody:
@@ -318,8 +319,8 @@ paths:
       description: >
         Either a request the revoker signed (compact JWS, typ kya-os-revocation+jwt, claims iss, credentialId, iat,
         jti, aud = <API>/v1/revocations), or credentialId and revoker with the admin API key for a revoker whose key
-        Helix holds. Allowed revokers: the direct issuer, any ancestor issuer, the root Responsible Party, and an
-        identity credential's responsibleParty; never the subject. Every affected bit flips on its issuer's list in one
+        Helix holds. Allowed revokers: the direct issuer, any ancestor issuer and the root Responsible Party; never
+        the subject. Every affected bit flips on its issuer's list in one
         transaction, each list is republished, one audit event and one revocation signal (RFC 8417 SET) per credential.
       parameters:
         - in: header
@@ -514,11 +515,11 @@ paths:
       summary: Onboard an agent (server-custody)
       description: >
         Redeems an enrollment token in a single call: the server generates
-        and holds the agent's keypair, creates its DID, and issues its
-        AgentIdentityCredential plus one CapabilityAttestationCredential per
-        requested scope (story F-1). The response's vcId is the identity
-        credential. There is no separate challenge/verify step -- just this
-        one call after POST /v1/enrollment-tokens.
+        and holds the agent's keypair, creates its DID, and issues one
+        CapabilityAttestationCredential per requested scope (story F-1); the
+        agent has no identity credential. There is no separate
+        challenge/verify step -- just this one call after POST
+        /v1/enrollment-tokens.
       requestBody:
         required: true
         content:
@@ -543,8 +544,10 @@ paths:
                 properties:
                   agentDid:
                     type: string
-                  vcId:
-                    type: string
+                  attestations:
+                    type: array
+                    items:
+                      type: object
   /v1/challenges:
     post:
       summary: Issue user verification challenge
@@ -717,8 +720,8 @@ components:
       type: object
       description: >
         A user credential (HelixUserCredential). Agents are not issued
-        credentials here: onboarding gives them an AgentIdentityCredential and
-        one CapabilityAttestationCredential per scope (story F-1).
+        credentials here: onboarding gives them one
+        CapabilityAttestationCredential per scope (story F-1).
       required: [subjectDid, subjectType, userId, expiresInSeconds]
       additionalProperties: false
       properties:
@@ -752,6 +755,11 @@ components:
           minimum: 0
           maximum: 5
           default: 0
+          description: >
+            How many times the agent may pass its authority on, as for POST
+            /v1/agents. Kept with the token; every base visa the agent gets
+            when the token is redeemed carries it. Anything other than a whole
+            number from 0 to 5 is refused with 400 VALIDATION_ERROR.
     PrepareGrantRequest:
       type: object
       required:

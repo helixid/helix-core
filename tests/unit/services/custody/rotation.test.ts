@@ -151,15 +151,9 @@ describe('Helix-held keys rotate inside the KeyStore (C-E point 7)', () => {
 });
 
 describe('the compromise path (C-E point 5)', () => {
-  it('revoking a superseded key marks it revoked in the document, ends its overlap, revokes its hops and reissues the card credential', async () => {
+  it('revoking a superseded key marks it revoked in the document, ends its overlap and revokes its hops; no credential is reissued', async () => {
     const reissuer = recordingReissuer();
-    const reissued: string[] = [];
     const h = harness({ hopReissuer: reissuer });
-    // The harness's credentials gain the identity reissue C-E uses.
-    (h.service as unknown as { options: { credentials: { reissueIdentity?: unknown } } }).options.credentials.reissueIdentity = async (input: { vcId: string; agentDid: string }) => {
-      reissued.push(`${input.vcId}@${input.agentDid}`);
-      return 'vc:test:renewed';
-    };
     const { enrolled, key } = await onboardSelf(h);
     const oldKid = enrolled.kid!;
     const signedBefore = await signDataIntegrity({ issuer: enrolled.did, n: 1 }, { did: enrolled.did, kid: 'key-1', sign: async (bytes) => Buffer.from(key.sign(bytes), 'base64url') }, { created: h.now.value.toISOString() });
@@ -168,8 +162,8 @@ describe('the compromise path (C-E point 5)', () => {
     h.now.value = new Date(h.now.value.getTime() + 60_000);
 
     const revoked = await h.service.revokeKey(enrolled.did, 'key-1', h.context({ actor: 'did:web:helix.example:accounts:00ff' }), 'agent');
-    expect(revoked).toMatchObject({ revokedKid: oldKid, revokedHops: ['urn:zcap:a', 'urn:zcap:b'], rotationSequence: 3, credentialVcId: 'vc:test:renewed' });
-    expect(reissued).toEqual([`vc:test:1@${enrolled.did}`]);
+    expect(revoked).toMatchObject({ revokedKid: oldKid, revokedHops: ['urn:zcap:a', 'urn:zcap:b'], rotationSequence: 3, credentialVcId: 'att:test:1' });
+    expect(h.issued).toHaveLength(1);
     expect(reissuer.calls['revoke']).toEqual([expect.objectContaining({ did: enrolled.did, kid: oldKid, bound: expect.objectContaining({ until: expect.any(Date) }) })]);
     expect(revoked.keys.find((entry) => entry.kid === oldKid)).toMatchObject({ status: 'revoked', revokedAt: h.now.value.toISOString(), retiresAt: h.now.value.toISOString() });
 
@@ -179,7 +173,7 @@ describe('the compromise path (C-E point 5)', () => {
     // Even a proof made before the compromise is refused now.
     expect(await verifyDataIntegrity(signedBefore, async () => document as unknown as JwsDidDocument)).toMatchObject({ ok: false, reason: 'key_revoked' });
     expect(events(h, CustodyEvents.CUSTODY_KEY_COMPROMISED)).toEqual([
-      expect.objectContaining({ oldKid, newKid: `${enrolled.did}#key-2`, rotationSequence: 3, revokedHops: 2, credentialVcId: 'vc:test:renewed', actor: 'did:web:helix.example:accounts:00ff' }),
+      expect.objectContaining({ oldKid, newKid: `${enrolled.did}#key-2`, rotationSequence: 3, revokedHops: 2, credentialVcId: 'att:test:1', actor: 'did:web:helix.example:accounts:00ff' }),
     ]);
     // A retiring key that is revoked never retires later.
     h.now.value = new Date(h.now.value.getTime() + 2 * 86_400_000);
@@ -187,15 +181,15 @@ describe('the compromise path (C-E point 5)', () => {
     expect((await h.service.getCustody(enrolled.did)).keys[0]).toMatchObject({ status: 'revoked' });
   });
 
-  it('a Helix-held key revoked is shredded; the identity is kept when nothing reissues it', async () => {
+  it('a Helix-held key revoked is shredded; the attestations are kept', async () => {
     const h = harness();
-    const agent = await h.service.createAgent({ name: 'Custodial', keyCustody: 'helix' }, h.context());
+    const agent = await h.service.createAgent({ name: 'Custodial', scopes: ['read:orders'], keyCustody: 'helix' }, h.context());
     await h.service.rotateKey(agent.did, {}, h.context());
     h.now.value = new Date(h.now.value.getTime() + 2 * 86_400_000);
     await h.service.finalizeRotation(agent.did, h.context());
     const revoked = await h.service.revokeKey(agent.did, `${agent.did}#key-1`, h.context());
     // Already shredded when its overlap ended; a retired key's validUntil stays where it was.
-    expect(revoked).toMatchObject({ revokedHops: [], credentialVcId: 'vc:test:1' });
+    expect(revoked).toMatchObject({ revokedHops: [], credentialVcId: 'att:test:1' });
     expect(revoked.keys[0]).toMatchObject({ status: 'revoked', retiresAt: new Date(new Date('2026-11-21T10:00:00Z').getTime() + 86_400_000).toISOString() });
   });
 
@@ -214,12 +208,11 @@ describe('the compromise path (C-E point 5)', () => {
 });
 
 describe('rotation edges', () => {
-  it('a reissue that returns nothing keeps the credential; a background run skips a subject gone since it was listed', async () => {
+  it('an agent with no scopes has no credential id after a key revocation; a background run skips a subject gone since it was listed', async () => {
     const h = harness();
-    (h.service as unknown as { options: { credentials: { reissueIdentity?: unknown } } }).options.credentials.reissueIdentity = async () => null;
     const agent = await h.service.createAgent({ name: 'Custodial', keyCustody: 'helix' }, h.context());
     await h.service.rotateKey(agent.did, {}, h.context());
-    expect((await h.service.revokeKey(agent.did, 'key-1', h.context())).credentialVcId).toBe('vc:test:1');
+    expect((await h.service.revokeKey(agent.did, 'key-1', h.context())).credentialVcId).toBeNull();
     const records = (h.service as unknown as { options: { records: { listRetiringDue: unknown } } }).options.records;
     records.listRetiringDue = async () => ['did:web:helix.example:agents:gone'];
     expect(await h.service.finalizeDueRotations()).toEqual([]);

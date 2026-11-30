@@ -21,10 +21,10 @@ import { CredentialService } from '../../../../src/services/credentials/credenti
 import { StatusListPublisher, StatusListService } from '../../../../src/services/status-lists/status-list.service.js';
 import { RevocationService } from '../../../../src/services/revocation/revocation.service.js';
 import { DbKeyStore } from '../../../../src/services/custody/db-key-store.js';
-import { UserKeyService } from '../../../../src/services/consent/user-key.service.js';
+import { UserKeyService, userKeyGrantsFrom } from '../../../../src/services/consent/user-key.service.js';
 import { ConsentService, type ConsentServiceOptions } from '../../../../src/services/consent/consent.service.js';
 import {
-  CONSENT_RENEWAL_TYP,
+  CONSENT_LOOKUP_TYP,
   CONSENT_REQUEST_TYP,
   CONSENT_WITHDRAWAL_TYP,
   signRequest,
@@ -51,6 +51,8 @@ export const OTHER_AGENT = keyed('7'.repeat(64), 'did:web:helix.example:agents:e
 export interface WorldOptions {
   agentScopes?: Record<string, string[] | undefined>;
   consent?: Partial<ConsentServiceOptions>;
+  /** Registered agent names, as `agentNameOf` reads them. */
+  agentNames?: Record<string, string> | undefined;
 }
 
 export function consentWorld(options: WorldOptions = {}) {
@@ -64,7 +66,7 @@ export function consentWorld(options: WorldOptions = {}) {
   const repo = new ConsentRepository();
   const keyTable = new WrappedKeyRepository();
   const keyStore = new DbKeyStore({ table: keyTable, keyEncryptionKey: 'ab'.repeat(32), clock: () => new Date(now) });
-  const userKeys = new UserKeyService({ repo, keyStore, audit, clock });
+  const userKeys: UserKeyService = new UserKeyService({ repo, keyStore, grantsOf: (did) => userKeyGrantsFrom(credentials)(did), audit, clock });
   const publisher = new StatusListPublisher({
     repo: vcRepo,
     helixIssuerDid: HELIX.did,
@@ -78,7 +80,7 @@ export function consentWorld(options: WorldOptions = {}) {
     clock,
   });
   const statusLists = new StatusListService({ publisher, repo: vcRepo, audit });
-  const credentials = new CredentialService(
+  const credentials: CredentialService = new CredentialService(
     vcRepo,
     statusLists,
     { resolveDID: vi.fn(async () => ({})), registerResolvedDID: vi.fn(async () => undefined) } as never,
@@ -98,6 +100,7 @@ export function consentWorld(options: WorldOptions = {}) {
     apiBaseUrl: API,
     serviceOf: async (did) => known[did],
     agentScopesOf: async (did) => options.agentScopes?.[did],
+    agentNameOf: async (did) => options.agentNames?.[did],
     audit,
     clock,
     ...options.consent,
@@ -120,15 +123,15 @@ export function consentWorld(options: WorldOptions = {}) {
     signRequest(body, signer, typ, `${API}/v1/consent/${path}`, now);
   const requestJws = (body: Record<string, unknown>, signer: Signer = SERVICE.signer): Promise<string> =>
     signed({ serviceUserId: 'user-1', grant: grant(), ...body }, signer, CONSENT_REQUEST_TYP, 'requests');
-  const renewalJws = (body: Record<string, unknown>, signer: Signer = AGENT.signer): Promise<string> => signed(body, signer, CONSENT_RENEWAL_TYP, 'renewals');
+  const lookupJws = (body: Record<string, unknown>, signer: Signer = AGENT.signer): Promise<string> => signed(body, signer, CONSENT_LOOKUP_TYP, 'grants');
   const withdrawalJws = (body: Record<string, unknown>, signer: Signer = SERVICE.signer): Promise<string> =>
     signed(body, signer, CONSENT_WITHDRAWAL_TYP, 'withdrawals');
 
-  /** Request, page, click: the approved consent. */
-  const consentTo = async (body: Record<string, unknown> = {}, signer: Signer = SERVICE.signer) => {
+  /** Request, page, click: the approved consent, for the whole time the service asks unless `duration` says less. */
+  const consentTo = async (body: Record<string, unknown> = {}, signer: Signer = SERVICE.signer, duration = 'window', scopes?: string[]) => {
     const created = await consent.createRequest(await requestJws(body, signer), 'req-create');
     const page = await consent.openPage(created.id);
-    const approved = await consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest }, 'req-approve');
+    const approved = await consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration, ...(scopes === undefined ? {} : { scopes }) }, 'req-approve');
     return { created, page, approved };
   };
 
@@ -157,7 +160,7 @@ export function consentWorld(options: WorldOptions = {}) {
     known,
     grant,
     requestJws,
-    renewalJws,
+    lookupJws,
     withdrawalJws,
     consentTo,
     bitOf,

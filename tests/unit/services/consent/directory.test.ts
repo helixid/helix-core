@@ -2,8 +2,8 @@
 // KYA-OS story L3-H: what the consent service asks the deployment: a known service and its name, and the
 // scopes an agent onboarded here is attested for.
 import { describe, expect, it } from 'vitest';
-import { AgentActiveCredentialNotFoundError, DelegateeNotAnAgentError, HelixError } from '../../../../src/core/index.js';
-import { consentAgentScopes, consentServiceDirectory } from '../../../../src/services/consent/directory.js';
+import { DelegateeNotAnAgentError, HelixError } from '../../../../src/core/index.js';
+import { consentAgentName, consentAgentScopes, consentServiceDirectory } from '../../../../src/services/consent/directory.js';
 import { MemoryJtiStore } from '../../../../src/services/consent/signed-request.js';
 
 describe('consentServiceDirectory', () => {
@@ -36,7 +36,7 @@ describe('consentAgentScopes', () => {
     const scopesOf = consentAgentScopes({
       getAgentScopes: async (did: string) => {
         if (did === 'did:web:elsewhere') throw new DelegateeNotAnAgentError(did);
-        if (did === 'did:web:revoked') throw new AgentActiveCredentialNotFoundError(did);
+        if (did === 'did:web:revoked') return { scopes: [] };
         if (did === 'did:web:broken') throw new HelixError('VALIDATION_ERROR', 'bad', 400);
         return { scopes: ['orders:read'] };
       },
@@ -57,5 +57,16 @@ describe('MemoryJtiStore', () => {
     now = 2001;
     expect(store.claim('a', 3000)).toBe(true);
     expect(new MemoryJtiStore().claim('b', Date.now() + 1000)).toBe(true);
+  });
+});
+
+describe('consentAgentName', () => {
+  it('reads the name this deployment recorded for the agent, else nothing', async () => {
+    const names: Record<string, { name?: string }> = { 'did:a': { name: 'Travel Planner Agent' }, 'did:empty': { name: '' }, 'did:unnamed': {} };
+    const nameOf = consentAgentName({ cardDetails: async (did) => names[did] });
+    expect(await nameOf('did:a')).toBe('Travel Planner Agent');
+    expect(await nameOf('did:empty')).toBeUndefined();
+    expect(await nameOf('did:unnamed')).toBeUndefined();
+    expect(await nameOf('did:unknown')).toBeUndefined();
   });
 });

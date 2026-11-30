@@ -29,8 +29,10 @@ import {
   DELEGATION_CREDENTIAL_TYPE,
   DELEGATION_HOP_CONTEXT,
   type BitstringStatusEntry,
+  LINK_ISSUER_TYPES,
   type Caveat,
   type DelegationCredential,
+  type LinkIssuerType,
   type SignedDelegationHop,
 } from './types.js';
 
@@ -49,6 +51,15 @@ export interface BuildDelegationHopInput {
   id?: string;
   validFrom?: string;
   proofCreated?: string;
+  /**
+   * The DID that issued the first link of the chain (Harish, 2026-11-28):
+   * for a first link, its own issuer; for a link under another, the same
+   * value as its parent's. Written with `issuerType` on every link Helix
+   * issues; a service checks both against the signatures.
+   */
+  onBehalfOf?: string;
+  /** What the signer is: `user` (the consent step) or `agent`. */
+  issuerType?: LinkIssuerType;
 }
 
 /** The root hop names the resource as its own parent (SPEC.md §6.10, "root"). */
@@ -73,6 +84,8 @@ export async function buildDelegationHop(
     throw new Error('allowedAction must be an array of non-empty strings');
   }
   if (typeof input.validUntil !== 'string') throw new Error('validUntil is required');
+  if (input.onBehalfOf !== undefined) requireDid(input.onBehalfOf, 'onBehalfOf');
+  if (input.issuerType !== undefined && !LINK_ISSUER_TYPES.includes(input.issuerType)) throw new Error('issuerType must be user or agent');
   const id = input.id ?? `urn:zcap:${randomUUID()}`;
   const credential: DelegationCredential = {
     '@context': [...DELEGATION_HOP_CONTEXT],
@@ -88,6 +101,8 @@ export async function buildDelegationHop(
       invocationTarget: input.invocationTarget,
       allowedAction: [...input.allowedAction],
       ...(input.caveats === undefined ? {} : { caveats: input.caveats.map((caveat) => ({ ...caveat })) }),
+      ...(input.onBehalfOf === undefined ? {} : { onBehalfOf: input.onBehalfOf }),
+      ...(input.issuerType === undefined ? {} : { issuerType: input.issuerType }),
     },
     credentialStatus: input.statusEntry,
   };

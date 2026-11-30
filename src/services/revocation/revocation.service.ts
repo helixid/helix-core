@@ -21,9 +21,8 @@
  * request is then checked against the chain:
  *
  * - allowed: the credential's direct issuer, any ancestor issuer of its
- *   delegation chain, the root Responsible Party (the root hop's issuer),
- *   and, for an identity credential, its `responsibleParty`;
- * - never the subject (a hop's invoker, an identity's or attestation's
+ *   delegation chain and the root Responsible Party (the root hop's issuer);
+ * - never the subject (a hop's invoker, an attestation's
  *   `credentialSubject.id`), whoever else it is.
  *
  * Then the target and, recursively, every descendant hop are revoked in one
@@ -43,7 +42,6 @@ import {
   DELEGATION_CREDENTIAL_TYPE,
   ErrorCode,
   HelixError,
-  IDENTITY_CREDENTIAL_TYPE,
   InvalidJWSError,
   readJwsHeader,
   signJws,
@@ -52,7 +50,7 @@ import {
   type Signer,
 } from '../../core/index.js';
 import type { VcRepository, VCRecord } from '../../repositories/vc.repository.js';
-import type { StatusListService } from '../status-lists/status-list.service.js';
+import type { RevokeContext, StatusListService } from '../status-lists/status-list.service.js';
 
 export const REVOCATION_REQUEST_TYP = 'kya-os-revocation+jwt';
 /** Story C-E: a request to revoke a compromised key, signed by an ancestor issuer. */
@@ -108,6 +106,9 @@ const issuerOf = (vc: Json): string | undefined => {
 };
 const typesOf = (vc: Json): string[] => (Array.isArray(vc['type']) ? (vc['type'] as string[]) : []);
 
+/** What a caller adds to the audit event of the credential it asks to revoke. */
+export type RevocationNote = Pick<RevokeContext, 'reason' | 'authorization' | 'responsibleParty'>;
+
 export class RevocationService {
   readonly #options: RevocationServiceOptions;
   readonly #clock: () => number;
@@ -129,9 +130,12 @@ export class RevocationService {
     return signJws(claims as unknown as Record<string, unknown>, revokerSigner, { header: { typ: REVOCATION_REQUEST_TYP } });
   }
 
-  /** `revoke(credentialId, revokerSigner)`: signs the request with the revoker's Signer, then judges it as any other. */
-  async revoke(credentialId: string, revokerSigner: Signer, requestId: string): Promise<RevocationOutcome> {
-    return this.revokeSigned(await this.signRequest(credentialId, revokerSigner), requestId);
+  /**
+   * `revoke(credentialId, revokerSigner)`: signs the request with the revoker's Signer, then judges it as any other.
+   * `note` goes on the audit event of the credential asked for: why, and what it allowed (a withdrawn consent says so).
+   */
+  async revoke(credentialId: string, revokerSigner: Signer, requestId: string, note?: RevocationNote): Promise<RevocationOutcome> {
+    return this.revokeSigned(await this.signRequest(credentialId, revokerSigner), requestId, note);
   }
 
   /** The claims of a request whose signature verified under its revoker's key; throws for anything else. */
@@ -237,7 +241,6 @@ export class RevocationService {
       }
     } else {
       if (typeof subject['id'] === 'string') subjects.add(subject['id']);
-      if (typesOf(vc).includes(IDENTITY_CREDENTIAL_TYPE) && typeof subject['responsibleParty'] === 'string') allowed.add(subject['responsibleParty']);
     }
     return { allowed, subjects };
   }
@@ -263,7 +266,7 @@ export class RevocationService {
   }
 
   /** Judges a signed request against the chain, then revokes the target and every descendant. */
-  async revokeSigned(jws: unknown, requestId: string): Promise<RevocationOutcome> {
+  async revokeSigned(jws: unknown, requestId: string, note?: RevocationNote): Promise<RevocationOutcome> {
     const claims = await this.verifyRequest(jws);
     const record = await this.#options.repo.findByVcId(claims.credentialId);
     if (!record) throw new HelixError(ErrorCode.VC_NOT_FOUND, 'Credential not found', 404);
@@ -280,7 +283,7 @@ export class RevocationService {
       );
     }
     const descendants = await this.descendantsOf(record.vcId);
-    const revoked = await this.#options.statusLists.revokeMany([record.vcId, ...descendants], { requestId, revoker: claims.iss });
+    const revoked = await this.#options.statusLists.revokeMany([record.vcId, ...descendants], { requestId, revoker: claims.iss, ...(note ?? {}) });
     return { credentialId: record.vcId, revoker: claims.iss, revoked: revoked.map((entry) => entry.vcId) };
   }
 }

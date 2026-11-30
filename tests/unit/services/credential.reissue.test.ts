@@ -3,10 +3,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   EnvSigner,
+  buildDelegationHop,
   derivePublicKey,
   evaluateDelegationChain,
   publicKeyToMultibase,
+  rootHopInput,
   verifyDelegationChainProofs,
+  type BitstringStatusEntry,
+  type BuildDelegationHopInput,
   type DIDDocument,
   type SignedDelegationHop,
 } from '../../../src/core/index.js';
@@ -34,6 +38,9 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
   let service: CredentialService;
   let agentDid: string;
   let delegateDid: string;
+  /** The agent that starts the chains with a hand-off of its own; its key is one Helix holds, so Helix can reissue its links. */
+  let starterDid: string;
+  let claimEntry: () => Promise<{ statusListCredentialUrl: string; statusListIndex: number }>;
   const documents: Record<string, DIDDocument> = {};
   const resolve = (async (did: string) => documents[did]) as unknown as DidResolver;
 
@@ -57,7 +64,9 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
         await vcRepo.revokeVc(vcId, 'helix-status-list-1', 'list');
         return { vcId, revoked: true as const, revokedAt: new Date().toISOString() };
       }),
+      ownsEntry: vi.fn(async () => true),
     };
+    claimEntry = statusStore.claimStatusListEntry;
     audit = new TestAuditTrail();
     service = new CredentialService(
       vcRepo,
@@ -71,12 +80,45 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
     documents[helixDid] = testDidDocument(helixDid, derivePublicKey(HELIX_KEY));
     agentDid = await custodialAgent();
     delegateDid = await custodialAgent();
+    starterDid = await custodialAgent();
   });
 
-  /** The agent's hops before its rotation: a leaf root hop, and a root hop it re-delegated below. */
+  /** A fresh entry on the status list, as a link carries it. */
+  async function freshEntry(): Promise<BitstringStatusEntry> {
+    const entry = await claimEntry();
+    return { id: `${entry.statusListCredentialUrl}#${entry.statusListIndex}`, type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: String(entry.statusListIndex), statusListCredential: entry.statusListCredentialUrl };
+  }
+
+  /**
+   * A first link `from` signed itself, unregistered: a hand-off to `to` on an entry of `from`'s own list.
+   * `named: false` leaves out who it acts for, as links stored before that field existed do.
+   */
+  async function signFirstLink(from: string, to: string, overrides: Partial<BuildDelegationHopInput> = {}, named = true): Promise<SignedDelegationHop> {
+    return buildDelegationHop(
+      rootHopInput({
+        invoker: to,
+        invocationTarget: RESOURCE,
+        allowedAction: ['orders:read'],
+        validUntil: '2031-01-01T00:00:00Z',
+        statusEntry: await freshEntry(),
+        ...(named ? { onBehalfOf: from, issuerType: 'agent' as const } : {}),
+        ...overrides,
+      }),
+      await service.signerFor(from),
+    );
+  }
+
+  /** The starter's hand-off to `to`, kept by Helix as the first link of a chain (`registerLink`). */
+  async function handOff(to: string, overrides: Partial<BuildDelegationHopInput> = {}): Promise<SignedDelegationHop> {
+    const link = await signFirstLink(starterDid, to, overrides);
+    await service.registerLink(link, starterDid, resolve, 'r');
+    return link;
+  }
+
+  /** The agent's hops before its rotation: a leaf first link, and a first link it re-delegated below. */
   async function hopsBeforeRotation() {
-    const leaf = await service.issueRootHop({ issuer: helixDid, invoker: agentDid, invocationTarget: RESOURCE, allowedAction: ['orders:read'], caveats: [{ type: 'ValidUntil', date: '2030-01-01T00:00:00Z' }] }, 'r1');
-    const parent = await service.issueRootHop({ issuer: helixDid, invoker: agentDid, invocationTarget: RESOURCE, allowedAction: ['orders:read', 'orders:write'] }, 'r2');
+    const leaf = await handOff(agentDid, { caveats: [{ type: 'ValidUntil', date: '2030-01-01T00:00:00Z' }] });
+    const parent = await handOff(agentDid, { allowedAction: ['orders:read', 'orders:write'] });
     const { hop: child } = await service.issueHop(parent.id, { invoker: delegateDid, allowedAction: ['orders:read'] }, 'r3');
     await tick();
     const rotatedAt = new Date();
@@ -94,7 +136,8 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
     const hop = fresh.vcJson as SignedDelegationHop;
     expect(hop.id).not.toBe(leaf.id);
     expect(hop.credentialStatus.statusListIndex).not.toBe(leaf.credentialStatus.statusListIndex);
-    expect(hop.credentialSubject).toMatchObject({ invoker: agentDid, parentCapability: RESOURCE, invocationTarget: RESOURCE, allowedAction: ['orders:read'], caveats: leaf.credentialSubject.caveats });
+    expect(hop.issuer).toBe(starterDid);
+    expect(hop.credentialSubject).toMatchObject({ invoker: agentDid, parentCapability: RESOURCE, invocationTarget: RESOURCE, allowedAction: ['orders:read'], caveats: leaf.credentialSubject.caveats, onBehalfOf: starterDid, issuerType: 'agent' });
     expect(hop.validUntil).toBe(leaf.validUntil);
     expect(evaluateDelegationChain([hop]).ok).toBe(true);
     expect((await verifyDelegationChainProofs([hop], resolve)).ok).toBe(true);
@@ -103,11 +146,41 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
     expect(audit.ofType('delegation.issued').at(-1)).toMatchObject({ correlationId: 'rot', action: { name: 'reissued' }, details: { delegationRef: hop.id } });
   });
 
+  it('a link under another names who the chain acts on behalf of, and a reissue keeps it', async () => {
+    const { child, bound } = await hopsBeforeRotation();
+    // The chain starts with the starter's hand-off, so it acts on behalf of the starter.
+    expect(child.credentialSubject).toMatchObject({ onBehalfOf: starterDid, issuerType: 'agent' });
+    const result = await service.reissueHopsForKid({ did: delegateDid, oldKid: `${delegateDid}#key-1`, newKid: `${delegateDid}#key-2`, requestId: 'rot', bound });
+    const fresh = (await vcRepo.findByVcId(result.reissuedHops![child.id]!))!.vcJson as SignedDelegationHop;
+    expect(fresh.id).not.toBe(child.id);
+    expect(fresh.credentialSubject).toMatchObject({ invoker: delegateDid, onBehalfOf: starterDid, issuerType: 'agent' });
+  });
+
+  it('an older first link that names no one: the links below act on behalf of its issuer, and a reissue adds nothing', async () => {
+    // Stored before links said who they act for: kept as it is, not through registerLink, which wants a hand-off.
+    const older = await signFirstLink(starterDid, agentDid, {}, false);
+    await vcRepo.createVc({ vcId: older.id, subjectDid: agentDid, subjectType: 'agent', vcJson: older, statusListIndex: Number(older.credentialStatus.statusListIndex), expiresAt: null, vcType: 'DelegationCredential', issuerDid: starterDid });
+    const { hop: child } = await service.issueHop(older.id, { invoker: delegateDid, allowedAction: ['orders:read'] }, 'r');
+    expect(child.credentialSubject).toMatchObject({ onBehalfOf: starterDid, issuerType: 'agent' });
+    // A link the agent adds under it itself, in its SDK, is kept when it acts on behalf of that same issuer.
+    const own = await buildDelegationHop(
+      { invoker: delegateDid, parentCapability: older.id, invocationTarget: RESOURCE, allowedAction: ['orders:read'], validUntil: older.validUntil, statusEntry: await freshEntry(), onBehalfOf: starterDid, issuerType: 'agent' },
+      await service.signerFor(agentDid),
+    );
+    expect(await service.registerLink(own, agentDid, resolve, 'r')).toEqual({ id: own.id, stored: true });
+    const leaf = await signFirstLink(starterDid, delegateDid, {}, false);
+    await vcRepo.createVc({ vcId: leaf.id, subjectDid: delegateDid, subjectType: 'agent', vcJson: leaf, statusListIndex: Number(leaf.credentialStatus.statusListIndex), expiresAt: null, vcType: 'DelegationCredential', issuerDid: starterDid });
+    const result = await service.reissueHopsForKid({ did: delegateDid, oldKid: 'a', newKid: 'b', requestId: 'rot' });
+    const fresh = (await vcRepo.findByVcId(result.reissuedHops![leaf.id]!))!.vcJson as SignedDelegationHop;
+    expect(fresh.credentialSubject.onBehalfOf).toBeUndefined();
+    expect(fresh.credentialSubject.issuerType).toBeUndefined();
+  });
+
   it('reports a hop whose issuer holds its own key, for its SDK to reissue', async () => {
     const { leaf, bound } = await hopsBeforeRotation();
     vi.spyOn(service, 'signerFor').mockRejectedValue(new Error('No key held'));
     const result = await service.reissueHopsForKid({ did: agentDid, oldKid: 'a', newKid: 'b', requestId: 'rot', bound });
-    expect(result).toMatchObject({ reissued: 0, pendingIssuers: [{ hopId: leaf.id, issuer: helixDid }] });
+    expect(result).toMatchObject({ reissued: 0, pendingIssuers: [{ hopId: leaf.id, issuer: starterDid }] });
   });
 
   it('reads only hops issued while the old key was current, and only hops delegated to the agent', async () => {
@@ -145,7 +218,7 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
 
   it('keeps validFrom on a reissued hop; expires nothing when no hop was bound; revokes a hop once when a cascade already took it', async () => {
     const future = new Date(Date.now() + 1000).toISOString();
-    const dated = await service.issueRootHop({ issuer: helixDid, invoker: agentDid, invocationTarget: RESOURCE, allowedAction: ['orders:read'] }, 'r');
+    const dated = await handOff(agentDid);
     // The stored copy is what the reissuer reads: give it a validFrom as a hop may carry one.
     const record = (await vcRepo.findByVcId(dated.id))!;
     (record.vcJson as Record<string, unknown>)['validFrom'] = future;
@@ -172,7 +245,7 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
   });
 
   it('a hop with neither a proof time nor a row time is bound to no window, and is still revoked when no window is given', async () => {
-    const hop = await service.issueRootHop({ issuer: helixDid, invoker: agentDid, invocationTarget: RESOURCE, allowedAction: ['orders:read'] }, 'r');
+    const hop = await handOff(agentDid);
     const timeless = async () => {
       const record = (await vcRepo.findByVcId(hop.id))!;
       const json = { ...(record.vcJson as Record<string, unknown>) };
@@ -186,19 +259,11 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
   });
 
   it('a hop without a proof time is placed by its row time', async () => {
-    const hop = await service.issueRootHop({ issuer: helixDid, invoker: agentDid, invocationTarget: RESOURCE, allowedAction: ['orders:read'] }, 'r');
+    const hop = await handOff(agentDid);
     const unsigned: Record<string, unknown> = { ...(hop as unknown as Record<string, unknown>) };
     delete unsigned['proof'];
-    await vcRepo.createVc({ vcId: 'urn:zcap:legacy', subjectDid: agentDid, subjectType: 'agent', vcJson: { ...unsigned, id: 'urn:zcap:legacy' }, statusListIndex: 99, expiresAt: null, vcType: 'DelegationCredential', issuerDid: helixDid });
+    await vcRepo.createVc({ vcId: 'urn:zcap:legacy', subjectDid: agentDid, subjectType: 'agent', vcJson: { ...unsigned, id: 'urn:zcap:legacy' }, statusListIndex: 99, expiresAt: null, vcType: 'DelegationCredential', issuerDid: starterDid });
     const revoked = await service.revokeHopsForKid({ did: agentDid, kid: 'a', requestId: 'cmp', bound: { from: new Date(Date.now() - 60_000), until: new Date(Date.now() + 60_000) } });
     expect(revoked.sort()).toEqual([hop.id, 'urn:zcap:legacy'].sort());
-  });
-
-  it('reissues the identity credential after a compromise; anything else is not an identity', async () => {
-    const identity = await service.issueIdentity({ agentDid, name: 'bot', ownerDid: helixDid }, 'i');
-    const renewed = await service.reissueIdentity({ vcId: identity.id }, 'cmp');
-    expect(renewed).toMatch(/^urn:uuid:/);
-    expect(renewed).not.toBe(identity.id);
-    expect(await service.reissueIdentity({ vcId: 'urn:uuid:none' }, 'cmp')).toBeNull();
   });
 });

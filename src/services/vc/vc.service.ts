@@ -40,18 +40,11 @@ import { NoopCache } from '../../cache/NoopCache.js';
 import { extractEd25519PublicKeyHexFromDIDDocument } from '../did/publicKey.js';
 
 type CredentialSubject = {
+  /** The agent's name on a credential issued before story F-1. */
   agentName?: string;
-  /** Story F-1: the identity credential names its agent here (`agentName` is the pre-F-1 member). */
-  name?: string;
   userId?: string;
   parentVcId?: string;
 };
-
-/** The agent's name for a summary: the identity credential's `name` (F-1), else a legacy `agentName`. */
-function agentNameOf(subject: CredentialSubject, vcType: string | null | undefined): string | undefined {
-  if (vcType === 'AgentIdentityCredential' && typeof subject.name === 'string' && subject.name !== '') return subject.name;
-  return subject.agentName;
-}
 
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
@@ -68,8 +61,8 @@ function getCredentialSubject(value: unknown): CredentialSubject {
 
 /**
  * A user credential (HelixUserCredential). Agents are not issued credentials
- * here: onboarding gives them an AgentIdentityCredential and one
- * CapabilityAttestationCredential per scope (story F-1, CredentialService).
+ * here: onboarding gives them one CapabilityAttestationCredential per scope
+ * (story F-1, CredentialService).
  */
 export interface IssueVCParams extends ReconcileOptions {
   subjectDid: string;
@@ -125,7 +118,7 @@ export interface ListVCFilters {
 export interface VCSummary {
   vcId: string;
   subjectDid: string;
-  /** The credential's own type, e.g. AgentIdentityCredential, CapabilityAttestationCredential or DelegationGrantCredential. */
+  /** The credential's own type, e.g. CapabilityAttestationCredential, DelegationCredential or DelegationGrantCredential. */
   vcType?: string | undefined;
   agentName?: string | undefined;
   scopes: string[];
@@ -135,7 +128,7 @@ export interface VCSummary {
   parentVcId?: string | undefined;
 }
 
-/** Renewal of a user credential: a fresh validity. Identity credentials renew through CredentialService.renewIdentity. */
+/** Renewal of a user credential: a fresh validity. */
 export interface RenewVCOptions {
   expiresInSeconds?: number | undefined;
 }
@@ -307,18 +300,6 @@ export class VCService implements IVCService {
           unknown
         >,
     );
-  }
-
-  /**
-   * The newest credential of `vcType` for the subject, whatever its status
-   * (revoked and expired included), or null: what an agent's card shows as
-   * its `revocation` once its identity is revoked.
-   */
-  async latestBySubjectDid(subjectDid: string, vcType: string): Promise<Record<string, unknown> | null> {
-    const records = (await this.vcRepo.findMany({ subjectDid })).filter((record) => record.vcType === vcType);
-    const newest = records.reduce<VCRecord | undefined>((latest, record) => (latest === undefined || (record.createdAt?.getTime() ?? 0) >= (latest.createdAt?.getTime() ?? 0) ? record : latest), undefined);
-    if (!newest) return null;
-    return (typeof newest.vcJson === 'string' ? JSON.parse(newest.vcJson) : newest.vcJson) as Record<string, unknown>;
   }
 
   async findActiveByVcIdForSubject(
@@ -578,12 +559,12 @@ export class VCService implements IVCService {
   async issueVC(params: IssueVCParams, requestId: string): Promise<IssueVCResult> {
     // 1. Only user credentials are issued here. The body of POST /v1/vcs is
     // not typed at runtime, so an agent request is refused explicitly: agents
-    // get an AgentIdentityCredential and capability attestations (story F-1).
+    // get capability attestations (story F-1).
     const body = params as unknown as Record<string, unknown>;
     if (body['subjectType'] !== 'user') {
       throw new HelixError(
         ErrorCode.VALIDATION_ERROR,
-        "Only user credentials are issued here (subjectType 'user'); agents receive an AgentIdentityCredential and capability attestations from POST /v1/agents",
+        "Only user credentials are issued here (subjectType 'user'); agents receive capability attestations from POST /v1/agents",
         400,
       );
     }
@@ -740,7 +721,7 @@ export class VCService implements IVCService {
         vcId: record.vcId,
         subjectDid: record.subjectDid,
         ...(vcType ? { vcType } : {}),
-        ...(agentNameOf(subject, vcType) ? { agentName: agentNameOf(subject, vcType) } : {}),
+        ...(subject.agentName ? { agentName: subject.agentName } : {}),
         scopes,
         status,
         issuedAt: record.createdAt?.toISOString() ?? validFrom,
@@ -855,14 +836,13 @@ export class VCService implements IVCService {
     const vcJson = asRecord(record.vcJson);
     const types = Array.isArray(vcJson['type']) ? (vcJson['type'] as unknown[]) : [];
     const subject = getCredentialSubject(vcJson);
-    // Only a user credential renews here. An agent's identity credential
-    // renews through CredentialService.renewIdentity (the route tries that
-    // first); attestations, delegation hops and grants are re-issued by
-    // whoever signs them, never re-signed as another credential type.
+    // Only a user credential renews here. Attestations, delegation hops and
+    // grants are re-issued by whoever signs them, never re-signed as another
+    // credential type.
     if (!types.includes('HelixUserCredential') || typeof subject.userId !== 'string') {
       throw new HelixError(
         ErrorCode.VALIDATION_ERROR,
-        'Only user credentials renew here; identity credentials renew through the credential service, and attestations, delegation hops and grants are re-issued by their issuer',
+        'Only user credentials renew here; attestations, delegation hops and grants are re-issued by their issuer',
         400,
       );
     }

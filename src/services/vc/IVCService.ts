@@ -4,8 +4,8 @@ export type VCStatus = 'active' | 'revoked' | 'expired';
 
 /**
  * A user credential (HelixUserCredential). Agents are not issued credentials
- * here: onboarding gives them an AgentIdentityCredential and one
- * CapabilityAttestationCredential per scope (story F-1, CredentialService).
+ * here: onboarding gives them one CapabilityAttestationCredential per scope
+ * (story F-1, CredentialService).
  */
 export interface IssueVCInput {
   subjectDid: string;

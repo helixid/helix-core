@@ -11,26 +11,29 @@
 // limitations under the License.
 
 /**
- * Issuance side of KYA-OS story F-1: identity credentials, capability
- * attestations and delegation hops, each signed by the right Signer (the
- * Helix issuer, a key Helix holds in custody, or an owner's SDK through a
- * signed credential the request carries), each with its own entry on the
- * platform status list, and a copy of each kept in the `vcs` table for the
- * console. No private key is read here: signing goes through a Signer.
+ * Issuance side of KYA-OS story F-1: capability attestations and delegation
+ * hops, each signed by the right Signer (the agent's controller, a key Helix
+ * holds in custody, or an owner's SDK through a signed credential the request
+ * carries), each with its own entry on its issuer's status list, and a copy of
+ * each kept in the `vcs` table for the console.
+ *
+ * An agent has no identity credential (Harish, 2026-11-30): it is its DID,
+ * its capability attestations (signed by the controller its DID document
+ * names: its account's DID, or the Helix issuer where there are no accounts)
+ * and its grants. Each attestation carries the agent's delegation depth
+ * limit. No private key is read here: signing goes through a Signer.
  */
 
 import {
-  AgentActiveCredentialNotFoundError,
   CAPABILITY_ATTESTATION_TYPE,
   DELEGATION_CREDENTIAL_TYPE,
   DIDDeactivatedError,
   ErrorCode,
   HelixError,
-  IDENTITY_CREDENTIAL_TYPE,
   MaxDelegationDepthExceededError,
   buildCapabilityAttestation,
   buildDelegationHop,
-  buildIdentityCredential,
+  canonicalize,
   credentialDigest,
   delegationRef,
   UNKNOWN_DELEGATION_REF,
@@ -40,6 +43,7 @@ import {
   resolveDID as resolveDIDCore,
   rootHopInput,
   verifyCapabilityAttestation,
+  verifyDelegationHop,
   type BitstringStatusEntry,
   type AuditEventInput,
   type AuditTrail,
@@ -49,8 +53,8 @@ import {
   type Signer,
   type SignedCapabilityAttestation,
   type SignedDelegationHop,
-  type SignedIdentityCredential,
 } from '../../core/index.js';
+import type { DidResolver } from '../../core/credentials/index.js';
 
 const DID_PATTERN = /^did:[^\r\n]+$/;
 
@@ -67,7 +71,7 @@ import type { DidKeyRepository } from '../../repositories/did-key.repository.js'
 import type { IKeyCustody } from '../key-custody/key-custody.js';
 import type { IDIDService } from '../did/IDIDService.js';
 import { CustodySigner } from './custody-signer.js';
-import { CUSTODIAL_SIGNING_SUBJECTS, type CustodialKeys } from '../custody/custodial-keys.js';
+import { CUSTODIAL_SIGNING_SUBJECTS, type CustodialKeys, type CustodialSigningUse } from '../custody/custodial-keys.js';
 import type { BoundWindow, HopReissueInput, HopReissueResult, HopReissuer, KidHopsInput, PendingIssuerHop } from '../custody/hop-reissue.js';
 
 /** The two years a credential lives by default; attestations and hops may be shorter. */
@@ -85,34 +89,44 @@ export interface StoredCredential<T = Record<string, unknown>> {
 /** The Helix copy of everything issued to one agent (story F-1 point 7). */
 export interface AgentCredentials {
   agentDid: string;
-  identity: StoredCredential<SignedIdentityCredential> | null;
   attestations: StoredCredential<SignedCapabilityAttestation>[];
   hops: StoredCredential<SignedDelegationHop>[];
 }
 
-export interface IssueIdentityInput {
+/** What revoking an agent revoked: its attestations, and the links it issued with every link below them. */
+export interface RevokedAgentCredentials {
   agentDid: string;
-  name: string;
-  ownerDid: string;
-  validUntil?: Date | null;
+  attestations: string[];
+  links: string[];
 }
 
 export interface IssueAttestationsInput {
   agentDid: string;
   capabilities: readonly string[];
   validUntil?: Date | null;
-  /** Default: the Helix issuer. An owner signs through the SDK instead (see `registerAttestation`). */
+  /**
+   * The DID that issues the attestations: the agent's controller. Helix must
+   * hold its key. Default: the `controller` the agent's DID document names,
+   * so Helix's own key signs an attestation only where Helix is the
+   * controller (a deployment without accounts, or a DID with no controller).
+   */
+  issuerDid?: string | undefined;
+  /**
+   * The agent's delegation depth limit, written on every attestation.
+   * Default: the limit its custody record holds, else 0.
+   */
+  maxDelegationDepth?: number | undefined;
+  /** An explicit Signer, over `issuerDid`. An owner signs through the SDK instead (see `registerAttestation`). */
   signer?: Signer;
 }
 
-export interface IssueRootHopInput {
-  /** The signing party: the Helix issuer, or a DID whose key Helix holds in custody. */
-  issuer: string;
+/** The grant a user signs at consent (`issueUserRootHop`); the signer is the user's key. */
+export interface IssueUserRootHopInput {
   invoker: string;
   invocationTarget: string;
   allowedAction: readonly string[];
   caveats?: readonly Caveat[];
-  validUntil?: string;
+  validUntil: string;
 }
 
 export interface IssueHopInput {
@@ -131,24 +145,11 @@ export interface CredentialStatusStore {
   claimStatusListEntry(issuerDid?: string): Promise<{ statusListCredentialUrl: string; statusListIndex: number }>;
   revokeVC(vcId: string, requestId: string): Promise<{ vcId: string; revoked: true; revokedAt: string }>;
   revokeMany?(vcIds: readonly string[], context: { requestId: string }): Promise<unknown>;
+  /** Whether `entry` is one this deployment handed out on `issuerDid`'s own list. Absent: no link signed elsewhere can be stored. */
+  ownsEntry?(issuerDid: string, entry: { statusListCredential: string; statusListIndex: string }): Promise<boolean>;
 }
 
-export type CredentialVcRepository = Pick<
-  VcRepository,
-  'createVc' | 'findByVcId' | 'findMany' | 'findActiveBySubjectDid' | 'findActiveChildren' | 'markAsRenewed'
->;
-
-export interface RenewIdentityInput {
-  expiresInSeconds?: number | undefined;
-}
-
-export interface RenewedIdentity {
-  vcId: string;
-  vc: SignedIdentityCredential;
-  previousVcId: string;
-  expiresAt: string | null;
-  statusListIndex: number;
-}
+export type CredentialVcRepository = Pick<VcRepository, 'createVc' | 'findByVcId' | 'findMany' | 'findActiveBySubjectDid' | 'findActiveChildren'>;
 
 function statusOf(record: VCRecord): CredentialStatus {
   if (record.revokedAt) return 'revoked';
@@ -223,10 +224,9 @@ export class CredentialService implements HopReissuer {
   }
 
   /**
-   * `delegation.issued` for a credential this platform now holds (identity,
-   * capability attestation or delegation hop): named by its SPEC 7.8
-   * reference with its digest; `parentRef` names the hop it derives from or
-   * the credential it renews.
+   * `delegation.issued` for a credential this platform now holds (capability
+   * attestation or delegation hop): named by its SPEC 7.8 reference with its
+   * digest; `parentRef` names the hop it derives from.
    */
   private auditIssued(credential: unknown, subjectDid: string, name: 'issued' | 'registered' | 'renewed' | 'reissued', requestId: string, parentRef?: string): void {
     const record = credential as Record<string, unknown>;
@@ -286,10 +286,10 @@ export class CredentialService implements HopReissuer {
    * pre-F-3 deployment still holds in did_keys. A self-custody subject's key
    * never reaches Helix: it signs its own hops.
    */
-  async signerFor(did: string, requestId = 'unspecified'): Promise<Signer> {
+  async signerFor(did: string, requestId = 'unspecified', purpose: CustodialSigningUse['purpose'] = 'hop'): Promise<Signer> {
     if (did === this.helixSigner.did) return this.helixSigner;
     for (const subjectType of CUSTODIAL_SIGNING_SUBJECTS) {
-      const signer = await this.custodialKeys?.signerFor(did, subjectType, { requestId, purpose: 'hop' });
+      const signer = await this.custodialKeys?.signerFor(did, subjectType, { requestId, purpose });
       if (signer) return signer;
     }
     const record = await this.keyRepository.findByDid(did);
@@ -344,61 +344,53 @@ export class CredentialService implements HopReissuer {
     this.auditIssued(credential, subjectDid, name, requestId, parentVcId ?? auditParent);
   }
 
-  async issueIdentity(input: IssueIdentityInput, requestId: string): Promise<SignedIdentityCredential> {
-    const statusEntry = await this.statusEntry(this.helixSigner.did);
-    const identity = await buildIdentityCredential(
-      {
-        agentDid: input.agentDid,
-        name: input.name,
-        ownerDid: input.ownerDid,
-        statusEntry,
-        ...(input.validUntil ? { validUntil: input.validUntil.toISOString() } : {}),
-      },
-      this.helixSigner,
-    );
-    await this.store(identity, input.agentDid, undefined, undefined, requestId);
-    return identity;
+  /**
+   * The controller the agent's DID document names (its account's DID), or
+   * undefined when the document names none, names the agent itself (a
+   * document that controls itself names no one else), is not the agent's
+   * document, or this server has no record of the DID.
+   */
+  private async controllerOf(agentDid: string, requestId: string): Promise<string | undefined> {
+    let resolved: Awaited<ReturnType<IDIDService['resolveDID']>>;
+    try {
+      resolved = await this.didService.resolveDID(agentDid, requestId);
+    } catch (error: unknown) {
+      if (error instanceof HelixError && error.code === ErrorCode.DID_NOT_FOUND) return undefined;
+      throw error;
+    }
+    const document = resolved.didDocument as { id?: unknown; controller?: unknown } | undefined;
+    if (document?.id !== agentDid) return undefined;
+    const controller = document.controller;
+    return typeof controller === 'string' && DID_PATTERN.test(controller) && controller !== agentDid ? controller : undefined;
   }
 
   /**
-   * Re-issue an identity credential: same agent, name and responsible party,
-   * a fresh id and validity. The old record stays active and points at the
-   * new one through `renewedByVcId`. Returns null when `vcId` is not an
-   * identity credential, so the caller can fall back to the legacy VC path.
+   * Who signs an agent's capability attestations when no Signer is given
+   * (Harish, 2026-11-28: Helix's own key signs no credential): the named
+   * issuer, else the controller the agent's DID document names (its
+   * account's DID). With neither, the Helix issuer, the controller of record
+   * on a deployment without accounts.
    */
-  async renewIdentity(vcId: string, input: RenewIdentityInput, requestId: string): Promise<RenewedIdentity | null> {
-    const record = await this.vcRepo.findByVcId(vcId);
-    if (!record || record.vcType !== IDENTITY_CREDENTIAL_TYPE) return null;
-    if (record.revokedAt) {
-      throw new HelixError(ErrorCode.VC_ALREADY_REVOKED, 'Cannot renew a revoked credential', 409);
-    }
-    const previous = stored<SignedIdentityCredential>(record).credential;
-    const validUntil = input.expiresInSeconds
-      ? new Date(Date.now() + input.expiresInSeconds * 1000)
-      : (record.expiresAt ?? null);
-    const identity = await this.issueIdentity(
-      {
-        agentDid: previous.credentialSubject.id,
-        name: previous.credentialSubject.name,
-        ownerDid: previous.credentialSubject.responsibleParty,
-        validUntil,
-      },
-      requestId,
-    );
-    await this.vcRepo.markAsRenewed(vcId, identity.id);
-    this.auditIssued(identity, previous.credentialSubject.id, 'renewed', requestId, vcId);
-    return {
-      vcId: identity.id,
-      vc: identity,
-      previousVcId: vcId,
-      expiresAt: identity.validUntil ?? null,
-      statusListIndex: Number(identity.credentialStatus.statusListIndex),
-    };
+  private async attestationSigner(input: IssueAttestationsInput, requestId: string): Promise<Signer> {
+    if (input.signer) return input.signer;
+    const issuer = input.issuerDid ?? (await this.controllerOf(input.agentDid, requestId));
+    return issuer === undefined || issuer === this.helixSigner.did ? this.helixSigner : this.signerFor(issuer, requestId, 'attestation');
   }
 
-  /** One attestation per capability, signed by `signer` (default the Helix issuer). */
+  /** The agent's delegation depth limit as its custody record holds it, or undefined for an agent with none here. */
+  private async recordedDelegationDepth(agentDid: string): Promise<number | undefined> {
+    return this.custodialKeys?.maxDelegationDepthOf?.(agentDid);
+  }
+
+  /**
+   * One attestation per capability, signed by the agent's controller (see
+   * `attestationSigner`), each on that issuer's own status list and each
+   * carrying the agent's delegation depth limit (Harish, 2026-11-30: the
+   * limit sits in every base visa).
+   */
   async issueAttestations(input: IssueAttestationsInput, requestId: string): Promise<SignedCapabilityAttestation[]> {
-    const signer = input.signer ?? this.helixSigner;
+    const signer = await this.attestationSigner(input, requestId);
+    const maxDelegationDepth = input.maxDelegationDepth ?? (await this.recordedDelegationDepth(input.agentDid)) ?? 0;
     const issued: SignedCapabilityAttestation[] = [];
     for (const capability of input.capabilities) {
       const statusEntry = await this.statusEntry(signer.did);
@@ -408,6 +400,7 @@ export class CredentialService implements HopReissuer {
           capability,
           validUntil: CredentialService.validUntil(input.validUntil),
           statusEntry,
+          maxDelegationDepth,
         },
         signer,
       );
@@ -420,7 +413,9 @@ export class CredentialService implements HopReissuer {
   /**
    * An attestation the owner signed through the SDK (self-custody: the key
    * stayed with the owner). Verified against the issuer's DID document
-   * before Helix keeps a copy; the subject must be `agentDid`.
+   * before Helix keeps a copy; the subject must be `agentDid`. For an agent
+   * whose custody record holds a delegation depth limit, the attestation
+   * must carry that same limit.
    */
   async registerAttestation(agentDid: string, value: unknown, requestId: string): Promise<SignedCapabilityAttestation> {
     const verdict = await verifyCapabilityAttestation(
@@ -431,6 +426,14 @@ export class CredentialService implements HopReissuer {
     if (!verdict.ok) {
       throw new HelixError(ErrorCode.VALIDATION_ERROR, `attestation refused: ${verdict.reason}: ${verdict.message}`, 400);
     }
+    const recorded = await this.recordedDelegationDepth(agentDid);
+    if (recorded !== undefined && verdict.maxDelegationDepth !== recorded) {
+      throw new HelixError(
+        ErrorCode.VALIDATION_ERROR,
+        `attestation refused: credentialSubject.maxDelegationDepth must be ${recorded}, the agent's delegation depth limit`,
+        400,
+      );
+    }
     if (await this.vcRepo.findByVcId(verdict.credential.id)) {
       throw new HelixError(ErrorCode.VALIDATION_ERROR, 'attestation already registered', 409);
     }
@@ -440,30 +443,36 @@ export class CredentialService implements HopReissuer {
 
   /**
    * Revokes one credential through the status store (story L3-C: its bit on
-   * the issuer's list, and the revocation signal). Revoking an agent's
-   * identity credential revokes the agent (Cleanup, Harish's pick A): every
-   * active capability attestation of that agent is revoked with it, so no
-   * verifier keeps granting its scopes. The agent's card keeps the revoked
-   * identity's status entry as its `revocation`. Hops are separate grants and
-   * are revoked on their own (`revokeHop`).
+   * the issuer's list, and the revocation signal). Hops are revoked with
+   * every hop below them through `revokeHop`; an agent as a whole through
+   * `revokeAgent`.
    */
-  /** Whether the credential is revoked (`CustodyCredentials.isRevoked`): false for one this deployment does not hold. */
-  async isRevoked(vcId: string): Promise<boolean> {
-    const record = await this.vcRepo.findByVcId(vcId);
-    return record !== null && record.revokedAt !== null && record.revokedAt !== undefined;
-  }
-
   async revokeVC(vcId: string, requestId: string): Promise<{ vcId: string; revoked: true; revokedAt: string }> {
-    const record = await this.vcRepo.findByVcId(vcId);
-    const result = await this.statusStore.revokeVC(vcId, requestId);
-    if (record?.vcType === IDENTITY_CREDENTIAL_TYPE) {
-      const attestations = await this.vcRepo.findActiveBySubjectDid(record.subjectDid, CAPABILITY_ATTESTATION_TYPE);
-      for (const attestation of attestations) await this.statusStore.revokeVC(attestation.vcId, requestId);
-    }
-    return result;
+    return this.statusStore.revokeVC(vcId, requestId);
   }
 
-  /** Revokes every active attestation of `capability` for the agent through the status list; identity is untouched. */
+  /**
+   * Revokes an agent's credentials (Harish, 2026-11-30): every active
+   * capability attestation it holds, and every active link it issued, each
+   * with every link below it. Its DID is deactivated by the caller where
+   * Helix hosts it (`CustodyService.revokeAgent`); links given to the agent
+   * by others are theirs to revoke.
+   */
+  async revokeAgent(agentDid: string, requestId: string): Promise<RevokedAgentCredentials> {
+    const attestations: string[] = [];
+    for (const record of await this.vcRepo.findActiveBySubjectDid(agentDid, CAPABILITY_ATTESTATION_TYPE)) {
+      await this.statusStore.revokeVC(record.vcId, requestId);
+      attestations.push(record.vcId);
+    }
+    const links: string[] = [];
+    for (const link of await this.linksIssuedBy(agentDid)) {
+      if (link.status !== 'active' || links.includes(link.vcId)) continue;
+      links.push(...(await this.revokeHop(link.vcId, requestId)));
+    }
+    return { agentDid, attestations, links };
+  }
+
+  /** Revokes every active attestation of `capability` for the agent through the status list. */
   async revokeAttestation(agentDid: string, capability: string, requestId: string): Promise<string[]> {
     const active = await this.vcRepo.findActiveBySubjectDid(agentDid, CAPABILITY_ATTESTATION_TYPE);
     const matching = active.filter((record) => stored<SignedCapabilityAttestation>(record).credential.credentialSubject.capability === capability);
@@ -480,11 +489,9 @@ export class CredentialService implements HopReissuer {
 
   /**
    * Refuses a hop to an agent this server knows but has revoked, before
-   * anything is signed: its DID is deactivated (410 `DID_DEACTIVATED`), or it
-   * holds identity credentials here and none is active, i.e. all are revoked
-   * or expired (404 `AGENT_ACTIVE_CREDENTIAL_NOT_FOUND`, as consent answers).
-   * An invoker this server has no record of is not refused here: the
-   * deployment's route authorizer decides about unknown DIDs.
+   * anything is signed: a revoked agent's DID is deactivated (410
+   * `DID_DEACTIVATED`). An invoker this server has no record of is not
+   * refused here: the deployment's route authorizer decides about unknown DIDs.
    */
   private async assertInvokerNotRevoked(invoker: string, requestId: string): Promise<void> {
     try {
@@ -492,11 +499,6 @@ export class CredentialService implements HopReissuer {
     } catch (error: unknown) {
       if (error instanceof HelixError && error.code === ErrorCode.DID_DEACTIVATED) throw new DIDDeactivatedError(invoker);
       if (!(error instanceof HelixError) || error.code !== ErrorCode.DID_NOT_FOUND) throw error;
-    }
-    const records = await this.vcRepo.findMany({ subjectDid: invoker });
-    if (!records.some((record) => record.vcType === IDENTITY_CREDENTIAL_TYPE)) return;
-    if ((await this.vcRepo.findActiveBySubjectDid(invoker, IDENTITY_CREDENTIAL_TYPE)).length === 0) {
-      throw new AgentActiveCredentialNotFoundError(invoker);
     }
   }
 
@@ -525,45 +527,17 @@ export class CredentialService implements HopReissuer {
     }
   }
 
-  /** The root of a chain: `parentCapability` is the resource itself. Any issuer Helix can sign for may issue it. */
-  async issueRootHop(input: IssueRootHopInput, requestId: string): Promise<SignedDelegationHop> {
-    await this.assertInvokerNotRevoked(input.invoker, requestId);
-    await this.assertDelegationDepth(input.issuer, []);
-    const signer = await this.signerFor(input.issuer, requestId);
-    const statusEntry = await this.statusEntry(signer.did);
-    const hop = await buildDelegationHop(
-      rootHopInput({
-        invoker: input.invoker,
-        invocationTarget: input.invocationTarget,
-        allowedAction: input.allowedAction,
-        ...(input.caveats === undefined ? {} : { caveats: input.caveats }),
-        validUntil: input.validUntil ?? CredentialService.validUntil(undefined),
-        statusEntry,
-      }),
-      signer,
-    );
-    const evaluation = evaluateDelegationChain([hop]);
-    if (!evaluation.ok) {
-      throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, evaluation.reasons.join('; '), 400);
-    }
-    await this.store(hop, input.invoker, [...input.allowedAction], undefined, requestId);
-    return hop;
-  }
-
   /**
-   * A root hop signed by a user's own did:key at consent (story L3-H point 3):
-   * `issuer` is the user, never Helix nor the service; the entry goes on the
-   * user's own status list (L3-C), which the same key signs. Only the consent
-   * service calls this, with the Signer of the user key the click unlocked,
-   * so no route can sign as a user. `name` is `renewed` for a renewal inside
-   * the consented window, which `parentRef` then links to the hop it renews.
+   * The grant a user's own did:key signs at consent: `issuer` is the user,
+   * never Helix nor the service; the entry goes on the user's own status
+   * list, which the same key signs. Only the consent service calls this,
+   * with the Signer of the user key the click unlocked, so no route can sign
+   * as a user. One grant per approval, valid as long as the user chose.
+   *
+   * This and an agent's own hand-off (`registerLink`) are the only ways a
+   * chain starts: Helix never signs the first link of a chain itself.
    */
-  async issueUserRootHop(
-    signer: Signer,
-    input: Omit<IssueRootHopInput, 'issuer' | 'validUntil'> & { validUntil: string },
-    requestId: string,
-    renews?: string,
-  ): Promise<SignedDelegationHop> {
+  async issueUserRootHop(signer: Signer, input: IssueUserRootHopInput, requestId: string): Promise<SignedDelegationHop> {
     const statusEntry = await this.statusEntry(signer.did);
     const hop = await buildDelegationHop(
       rootHopInput({
@@ -573,6 +547,9 @@ export class CredentialService implements HopReissuer {
         ...(input.caveats === undefined ? {} : { caveats: input.caveats }),
         validUntil: input.validUntil,
         statusEntry,
+        // The first link of a consent chain: the user is who the chain acts on behalf of.
+        onBehalfOf: signer.did,
+        issuerType: 'user',
       }),
       signer,
     );
@@ -580,28 +557,113 @@ export class CredentialService implements HopReissuer {
     if (!evaluation.ok) {
       throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, evaluation.reasons.join('; '), 400);
     }
-    await this.store(hop, input.invoker, [...input.allowedAction], undefined, requestId, renews === undefined ? 'issued' : 'renewed', signer.did, renews);
+    await this.store(hop, input.invoker, [...input.allowedAction], undefined, requestId, 'issued', signer.did);
     return hop;
   }
 
-  /** The chain a stored hop sits on, root to leaf, by following `parentVcId`. */
   /**
-   * The root issuer of every chain that delegates to `agentDid`: for each hop
-   * Helix holds whose invoker is the agent, the issuer of the chain's root.
-   * Story L3-H follow-up: an agent given a hop under a user's consent acts on
-   * user consent, whoever forwarded it.
+   * The first links `issuerDid` signed (a user's grants), oldest first, each
+   * with its status; only those given to `agentDid` when it is named.
    */
-  async rootIssuersOfHopsTo(agentDid: string): Promise<string[]> {
-    const roots = new Set<string>();
-    for (const record of await this.vcRepo.findMany({ subjectDid: agentDid })) {
-      if (record.vcType !== DELEGATION_CREDENTIAL_TYPE) continue;
-      let current: VCRecord | null = record;
-      for (let depth = 0; current?.parentVcId && depth < 10; depth += 1) current = await this.vcRepo.findByVcId(current.parentVcId);
-      if (current?.issuerDid && !current.parentVcId) roots.add(current.issuerDid);
-    }
-    return [...roots];
+  async grantsIssuedBy(issuerDid: string, agentDid?: string): Promise<StoredCredential<SignedDelegationHop>[]> {
+    const records = await this.vcRepo.findMany({ issuerDid, ...(agentDid === undefined ? {} : { subjectDid: agentDid }) });
+    return records
+      .filter((record) => record.vcType === DELEGATION_CREDENTIAL_TYPE && !record.parentVcId)
+      .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId))
+      .map((record) => stored<SignedDelegationHop>(record));
   }
 
+  /** Every link `issuerDid` signed (first links and links under others), oldest first, each with its status. */
+  async linksIssuedBy(issuerDid: string): Promise<StoredCredential<SignedDelegationHop>[]> {
+    const records = await this.vcRepo.findMany({ issuerDid });
+    return records
+      .filter((record) => record.vcType === DELEGATION_CREDENTIAL_TYPE)
+      .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId))
+      .map((record) => stored<SignedDelegationHop>(record));
+  }
+
+  /** The first links given to `agentDid` (whoever signed them), oldest first, each with its status. */
+  async grantsGivenTo(agentDid: string): Promise<StoredCredential<SignedDelegationHop>[]> {
+    const records = await this.vcRepo.findMany({ subjectDid: agentDid });
+    return records
+      .filter((record) => record.vcType === DELEGATION_CREDENTIAL_TYPE && !record.parentVcId)
+      .sort((a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId))
+      .map((record) => stored<SignedDelegationHop>(record));
+  }
+
+  /**
+   * Keeps the copy of a link its issuer signed itself, in its SDK (Harish,
+   * 2026-11-29: every credential has its copy here). `signerDid` is who sent
+   * it, in a request it signed. Stored only when it is what Helix would have
+   * signed itself:
+   *
+   * - the link passes the schema and its own proof, and its issuer sent it;
+   * - its revocation entry is one this deployment handed out on the
+   *   issuer's own list, and no other credential uses it;
+   * - a first link is an agent's hand-off (`issuerType: agent`, on behalf of
+   *   the agent itself); a user's grant is signed only at consent;
+   * - a link under another names a stored, active parent that was delegated
+   *   to the issuer, keeps who the chain acts for, does not widen it, stays
+   *   inside every agent's delegation depth above it, and names an invoker
+   *   that is not a revoked agent.
+   *
+   * Sending the same link again changes nothing.
+   */
+  async registerLink(link: unknown, signerDid: string, resolveDid: DidResolver, requestId: string): Promise<{ id: string; stored: boolean }> {
+    const refuse = (message: string, status = 400): never => {
+      throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, message, status);
+    };
+    const verdict = await verifyDelegationHop(link, resolveDid);
+    if (!verdict.ok) return refuse(`the link does not verify: ${verdict.reason}${verdict.message === undefined ? '' : `: ${verdict.message}`}`);
+    const hop = link as SignedDelegationHop;
+    const subject = hop.credentialSubject;
+    if (hop.issuer !== signerDid) return refuse(`a link is stored by the agent that signed it: this one is ${hop.issuer}'s, sent by ${signerDid}`, 403);
+    const invoker = invokerOf(hop);
+    if (invoker === undefined) return refuse('the link names no invoker');
+    const existing = await this.vcRepo.findByVcId(hop.id);
+    if (existing) {
+      if (canonicalize(stored<SignedDelegationHop>(existing).credential) === canonicalize(hop)) return { id: hop.id, stored: false };
+      throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, `another credential is stored as ${hop.id}`, 409);
+    }
+    const entry = hop.credentialStatus;
+    if ((await this.statusStore.ownsEntry?.(hop.issuer, entry)) !== true) {
+      return refuse(`the link's revocation entry is not one handed out on ${hop.issuer}'s own list here`);
+    }
+    const sameEntry = (await this.vcRepo.findMany({ issuerDid: hop.issuer })).some((record) => {
+      const status = (stored<{ credentialStatus?: { statusListCredential?: string; statusListIndex?: string } }>(record).credential).credentialStatus;
+      return status?.statusListCredential === entry.statusListCredential && String(status.statusListIndex) === String(entry.statusListIndex);
+    });
+    if (sameEntry) throw new HelixError(ErrorCode.DELEGATION_CHAIN_INVALID, 'another credential already uses that revocation entry', 409);
+    await this.assertInvokerNotRevoked(invoker, requestId);
+    const first = subject.parentCapability === subject.invocationTarget;
+    let parentChain: SignedDelegationHop[] = [];
+    if (first) {
+      if (subject.issuerType !== 'agent' || subject.onBehalfOf !== hop.issuer) {
+        return refuse('a first link an agent signs is a hand-off: issuerType agent, onBehalfOf the agent itself');
+      }
+      await this.assertDelegationDepth(hop.issuer, []);
+    } else {
+      const parentRecord = await this.vcRepo.findByVcId(subject.parentCapability);
+      if (!parentRecord || parentRecord.vcType !== DELEGATION_CREDENTIAL_TYPE) {
+        throw new HelixError(ErrorCode.DELEGATION_PARENT_VC_NOT_FOUND, `No delegation hop ${subject.parentCapability}`, 404);
+      }
+      if (statusOf(parentRecord) !== 'active') return refuse(`Delegation hop ${subject.parentCapability} is ${statusOf(parentRecord)}`);
+      parentChain = await this.chainOf(subject.parentCapability);
+      const parent = parentChain[parentChain.length - 1]!;
+      if (invokerOf(parent) !== hop.issuer) return refuse(`${subject.parentCapability} was not delegated to ${hop.issuer}`, 403);
+      const root = parentChain[0]!;
+      if (subject.issuerType !== 'agent' || subject.onBehalfOf !== (root.credentialSubject.onBehalfOf ?? root.issuer)) {
+        return refuse('a link under another is issued by an agent, on behalf of whoever issued the first link');
+      }
+      await this.assertDelegationDepth(root.issuer, parentChain.map((ancestor) => invokerOf(ancestor) ?? ''));
+    }
+    const evaluation = evaluateDelegationChain([...parentChain, hop]);
+    if (!evaluation.ok) return refuse(evaluation.reasons.join('; '));
+    await this.store(hop, invoker, [...subject.allowedAction], first ? undefined : subject.parentCapability, requestId, 'registered');
+    return { id: hop.id, stored: true };
+  }
+
+  /** The chain a stored hop sits on, root to leaf, by following `parentVcId`. */
   async chainOf(hopId: string): Promise<SignedDelegationHop[]> {
     const chain: SignedDelegationHop[] = [];
     let current = await this.vcRepo.findByVcId(hopId);
@@ -646,6 +708,9 @@ export class CredentialService implements HopReissuer {
         ...(input.caveats === undefined ? {} : { caveats: input.caveats }),
         validUntil: input.validUntil ?? parent.validUntil,
         statusEntry,
+        // A link under another: on behalf of whoever issued the first link, and signed by the agent that held the parent.
+        onBehalfOf: parentChain[0]!.credentialSubject.onBehalfOf ?? parentChain[0]!.issuer,
+        issuerType: 'agent',
       },
       signer,
     );
@@ -680,11 +745,6 @@ export class CredentialService implements HopReissuer {
     }
     for (const id of order) await this.statusStore.revokeVC(id, requestId);
     return order;
-  }
-
-  /** Story C-E point 5: a fresh identity credential for the same agent after a key compromise; its id, or null for a non-identity. */
-  async reissueIdentity(input: { vcId: string }, requestId: string): Promise<string | null> {
-    return (await this.renewIdentity(input.vcId, {}, requestId))?.vcId ?? null;
   }
 
   /** The active hops delegated to `did` while the key of `bound` was current, oldest first. */
@@ -727,6 +787,9 @@ export class CredentialService implements HopReissuer {
           ...(hop.validFrom === undefined ? {} : { validFrom: hop.validFrom }),
           validUntil: hop.validUntil,
           statusEntry: await this.statusEntry(signer.did),
+          // A reissue keeps who the chain acts on behalf of and what its issuer is.
+          ...(subject.onBehalfOf === undefined ? {} : { onBehalfOf: subject.onBehalfOf }),
+          ...(subject.issuerType === undefined ? {} : { issuerType: subject.issuerType }),
         },
         signer,
       );
@@ -768,19 +831,13 @@ export class CredentialService implements HopReissuer {
     return revoked;
   }
 
-  /** Everything Helix keeps for one agent, in issuance order; the active identity not yet renewed, else the latest. */
+  /** Everything Helix keeps for one agent, in issuance order: its capability attestations and the links given to it. */
   async listAgentCredentials(agentDid: string): Promise<AgentCredentials> {
     const records = [...(await this.vcRepo.findMany({ subjectDid: agentDid }))].sort(
       (a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId),
     );
-    const identityRecords = records.filter((record) => record.vcType === IDENTITY_CREDENTIAL_TYPE);
-    const identities = identityRecords.map((record) => stored<SignedIdentityCredential>(record));
-    // A renewed identity points at its successor, so the head of the lineage is the active one nobody renewed.
-    const current = identities.find((identity, index) => identity.status === 'active' && !identityRecords[index]!.renewedByVcId);
-    const activeIdentities = identities.filter((identity) => identity.status === 'active');
     return {
       agentDid,
-      identity: current ?? activeIdentities[activeIdentities.length - 1] ?? identities[identities.length - 1] ?? null,
       attestations: records
         .filter((record) => record.vcType === CAPABILITY_ATTESTATION_TYPE)
         .map((record) => stored<SignedCapabilityAttestation>(record)),

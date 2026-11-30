@@ -64,7 +64,6 @@ describe('AgentService Branch Coverage', () => {
     };
     credentialService = {
       issuerDid: 'did:key:z6MkHelixIssuer',
-      issueIdentity: vi.fn().mockResolvedValue({ id: 'urn:uuid:identity', credentialSubject: { id: 'did:1' } }),
       issueAttestations: vi.fn().mockResolvedValue([{ id: 'urn:uuid:attestation' }]),
     };
     service = new AgentService(
@@ -210,24 +209,17 @@ describe('AgentService Branch Coverage', () => {
         didService.createDID.mockResolvedValue({ did: 'did:1', hederaTransactionId: 'tx' });
 
         const res = await service.processOnboardVerify({ challengeId: 'c1', signature: '0'.repeat(128) }, 'req-1');
-        expect(res.agentDid).toBe('did:1');
-        expect(res.vcId).toBe('urn:uuid:identity');
-        expect(res.identity).toEqual({ id: 'urn:uuid:identity', credentialSubject: { id: 'did:1' } });
-        expect(res.attestations).toEqual([{ id: 'urn:uuid:attestation' }]);
-        // KYA-OS story F-1: the identity carries no scopes and names the Helix issuer as responsible party
-        // when the request names no owner; the fallback scope becomes one attestation.
-        expect(credentialService.issueIdentity).toHaveBeenCalledWith(
-          { agentDid: 'did:1', name: 'Agent', ownerDid: 'did:key:z6MkHelixIssuer', validUntil: null },
-          'req-1',
-        );
+        expect(res).toEqual({ agentDid: 'did:1', hederaTransactionId: 'tx', vcId: 'urn:uuid:attestation', attestations: [{ id: 'urn:uuid:attestation' }] });
+        // KYA-OS story F-1: no identity credential (Harish, 2026-11-30); the fallback scope becomes one
+        // attestation carrying the default delegation depth limit.
         expect(credentialService.issueAttestations).toHaveBeenCalledWith(
-          { agentDid: 'did:1', capabilities: ['read:orders'], validUntil: null },
+          { agentDid: 'did:1', capabilities: ['read:orders'], validUntil: null, maxDelegationDepth: 0 },
           'req-1',
         );
         expect(vcService.issueVC).not.toHaveBeenCalled();
     });
 
-    it('names the owner the request carries as the responsible party and attests every requested scope', async () => {
+    it("attests every requested scope with the token's delegation depth limit; no scopes, no credential id", async () => {
         repository.findChallengeById.mockResolvedValue({
             purpose: 'agent_onboarding',
             expiresAt: new Date(Date.now() + 10000),
@@ -238,25 +230,74 @@ describe('AgentService Branch Coverage', () => {
         repository.findEnrollmentTokenById.mockResolvedValue({
             agentName: 'billing-agent',
             requestedScopes: JSON.stringify(['read:orders', 'write:orders']),
+            maxDelegationDepth: 2,
             expiresAt: new Date('2027-01-01T00:00:00Z'),
         });
         vi.mocked(verifySignature).mockResolvedValue(true);
         didService.createDID.mockResolvedValue({ did: 'did:1', hederaTransactionId: 'tx' });
 
-        const res = await service.processOnboardVerify(
-          { challengeId: 'c1', signature: '0'.repeat(128) },
-          'req-1',
-          { ownerDid: 'did:key:z6MkOwner' },
-        );
+        const res = await service.processOnboardVerify({ challengeId: 'c1', signature: '0'.repeat(128) }, 'req-1');
         expect(res.agentDid).toBe('did:1');
-        expect(credentialService.issueIdentity).toHaveBeenCalledWith(
-          { agentDid: 'did:1', name: 'billing-agent', ownerDid: 'did:key:z6MkOwner', validUntil: new Date('2027-01-01T00:00:00Z') },
-          'req-1',
-        );
         expect(credentialService.issueAttestations).toHaveBeenCalledWith(
-          { agentDid: 'did:1', capabilities: ['read:orders', 'write:orders'], validUntil: new Date('2027-01-01T00:00:00Z') },
+          { agentDid: 'did:1', capabilities: ['read:orders', 'write:orders'], validUntil: new Date('2027-01-01T00:00:00Z'), maxDelegationDepth: 2 },
           'req-1',
         );
+
+        // A token with no scopes: nothing to issue, so no credential id.
+        repository.findChallengeById.mockResolvedValue({ purpose: 'agent_onboarding', expiresAt: new Date(Date.now() + 10000), nonce: '00', pendingPublicKeyHex: '00', enrollmentTokenId: 'tok-2' });
+        repository.findEnrollmentTokenById.mockResolvedValue({ agentName: 'bare', requestedScopes: '[]', expiresAt: null });
+        credentialService.issueAttestations.mockResolvedValueOnce([]);
+        const bare = await service.processOnboardVerify({ challengeId: 'c2', signature: '0'.repeat(128) }, 'req-2');
+        expect(bare).toEqual({ agentDid: 'did:1', hederaTransactionId: 'tx', attestations: [] });
+        expect(credentialService.issueAttestations).toHaveBeenLastCalledWith({ agentDid: 'did:1', capabilities: [], validUntil: null, maxDelegationDepth: 0 }, 'req-2');
+    });
+  });
+
+  describe('onboardWithCustody', () => {
+    function challengeFor(tokenId: string, withDidCreate: boolean) {
+        return {
+            purpose: 'agent_onboarding',
+            expiresAt: new Date(Date.now() + 10000),
+            nonce: '00',
+            pendingPublicKeyHex: 'ab'.repeat(32),
+            pendingDomains: '[]',
+            pendingDidCreateStateJson: withDidCreate ? '{}' : null,
+            enrollmentTokenId: tokenId,
+        };
+    }
+
+    it("makes and keeps the agent's key, and answers with its attestations and the first one's id; no identity credential", async () => {
+        keyCustody.generateAndEncrypt.mockReturnValue({ publicKey: 'ab'.repeat(32), encrypted: { ciphertext: 'c' } });
+        keyCustody.signWith.mockResolvedValue('0'.repeat(128));
+        repository.findEnrollmentTokenByHash.mockResolvedValue({ id: 'tok-1', usedAt: null, expiresAt: null });
+        repository.burnEnrollmentTokenAtomically.mockResolvedValue(true);
+        repository.findChallengeById.mockResolvedValue(challengeFor('tok-1', true));
+        repository.findEnrollmentTokenById.mockResolvedValue({ agentName: 'orders', requestedScopes: '["read:orders"]', maxDelegationDepth: 1, expiresAt: null });
+        vi.mocked(verifySignature).mockResolvedValue(true);
+        didService.createDID.mockResolvedValue({ did: 'did:1', hederaTransactionId: 'tx' });
+
+        const result = await service.onboardWithCustody({ enrollmentToken: 'enroll:x', domains: ['orders.example'] }, 'req-1');
+        expect(result).toEqual({ agentDid: 'did:1', vcId: 'urn:uuid:attestation', attestations: [{ id: 'urn:uuid:attestation' }] });
+        expect(agentKeyRepository.create).toHaveBeenCalledWith({ did: 'did:1', subjectType: 'agent', ciphertext: 'c' });
+        // The challenge nonce and the DID creation payload are both signed with the held key.
+        expect(keyCustody.signWith).toHaveBeenCalledTimes(2);
+        expect(credentialService.issueAttestations).toHaveBeenCalledWith({ agentDid: 'did:1', capabilities: ['read:orders'], validUntil: null, maxDelegationDepth: 1 }, 'req-1');
+    });
+
+    it('signs no DID creation payload when there is none, and names no credential when nothing was issued', async () => {
+        keyCustody.generateAndEncrypt.mockReturnValue({ publicKey: 'ab'.repeat(32), encrypted: { ciphertext: 'c' } });
+        keyCustody.signWith.mockResolvedValue('0'.repeat(128));
+        didService.prepareDIDCreation.mockResolvedValue({ stateJson: '{}', signingPayloadHex: '' });
+        repository.findEnrollmentTokenByHash.mockResolvedValue({ id: 'tok-2', usedAt: null, expiresAt: null });
+        repository.burnEnrollmentTokenAtomically.mockResolvedValue(true);
+        repository.findChallengeById.mockResolvedValue(challengeFor('tok-2', false));
+        repository.findEnrollmentTokenById.mockResolvedValue({ agentName: 'bare', requestedScopes: '[]', expiresAt: null });
+        credentialService.issueAttestations.mockResolvedValueOnce([]);
+        vi.mocked(verifySignature).mockResolvedValue(true);
+        didService.createDID.mockResolvedValue({ did: 'did:2', hederaTransactionId: 'tx' });
+
+        expect(await service.onboardWithCustody({ enrollmentToken: 'enroll:y' }, 'req-2')).toEqual({ agentDid: 'did:2', attestations: [] });
+        expect(keyCustody.signWith).toHaveBeenCalledTimes(1);
     });
   });
 

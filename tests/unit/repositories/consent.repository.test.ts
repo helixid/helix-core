@@ -1,12 +1,12 @@
 // Copyright 2026 DgVerse LLP
-// KYA-OS story L3-H: consent_requests, user_keys and user_consents on every storage backend. The Prisma
+// User consent storage: consent_requests and user_keys on every storage backend. The Prisma
 // driver runs the same contract over a small in-memory stand-in for the Prisma delegates it calls.
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import type { PrismaClient } from '@prisma/client';
-import { ConsentRepository, type NewConsentRequest, type NewUserConsent } from '../../../src/repositories/consent.repository.js';
+import { ConsentRepository, type NewConsentRequest } from '../../../src/repositories/consent.repository.js';
 import { InMemoryConsentStorageDriver, PrismaConsentStorageDriver, SqliteConsentStorageDriver, createConsentStorageDriver } from '../../../src/repositories/drivers/consent.drivers.js';
 import { SqliteStore } from '../../../src/storage/sqlite.js';
 import { UnsupportedStorageDriverError } from '../../../src/storage/driver-registry.js';
@@ -20,7 +20,13 @@ type Row = Record<string, unknown>;
 function delegate(key: string) {
   const rows = new Map<string, Row>();
   let tick = 0;
-  const matches = (row: Row, where: Row): boolean => Object.entries(where).every(([field, value]) => (value === null ? row[field] === null || row[field] === undefined : row[field] === value));
+  const matches = (row: Row, where: Row): boolean =>
+    Object.entries(where).every(([field, value]) => {
+      if (value === null) return row[field] === null || row[field] === undefined;
+      // `{ lte: <Date> }`: at or before.
+      if (typeof value === 'object' && !(value instanceof Date)) return (row[field] as Date).getTime() <= (value as { lte: Date }).lte.getTime();
+      return row[field] === value;
+    });
   const ordered = (orderBy?: { createdAt: 'asc' | 'desc' }): Row[] => {
     const all = [...rows.values()].sort((a, b) => (a['createdAt'] as Date).getTime() - (b['createdAt'] as Date).getTime());
     return orderBy?.createdAt === 'desc' ? all.reverse() : all;
@@ -63,7 +69,7 @@ function delegate(key: string) {
   };
 }
 
-const fakePrisma = (): PrismaClient => ({ consentRequest: delegate('id'), userKey: delegate('did'), userConsent: delegate('id') }) as unknown as PrismaClient;
+const fakePrisma = (): PrismaClient => ({ consentRequest: delegate('id'), userKey: delegate('did') }) as unknown as PrismaClient;
 
 const backends: [string, () => ConsentRepository][] = [
   ['memory', () => new ConsentRepository()],
@@ -86,26 +92,6 @@ function request(id: string, overrides: Partial<NewConsentRequest> = {}): NewCon
     display: { serviceName: 'Shop' },
     returnUrl: 'https://s.example/back',
     expiresAt: new Date('2026-12-01T00:10:00Z'),
-    ...overrides,
-  };
-}
-
-function consent(id: string, overrides: Partial<NewUserConsent> = {}): NewUserConsent {
-  return {
-    id,
-    requestId: 'req-1',
-    userDid: 'did:key:z6Mkuser1',
-    serviceDid: 'did:web:s:services:1',
-    serviceUserRef: 'sha256:u1',
-    agentDid: 'did:web:a:agents:1',
-    invocationTarget: 'did:web:s:services:1',
-    allowedAction: ['orders:read'],
-    caveats: [{ type: 'Expiry' }],
-    windowUntil: new Date('2027-01-01T00:00:00Z'),
-    hopLifetimeSeconds: null,
-    consentType: 'user-signed',
-    latestHopId: 'urn:zcap:1',
-    lastHopUntil: new Date('2026-12-01T01:00:00Z'),
     ...overrides,
   };
 }
@@ -135,6 +121,23 @@ describe.each(backends)('consent repository (%s)', (_name, make) => {
     expect(await repo.hasRequestForAgent('did:web:a:agents:9')).toBe(false);
   });
 
+  it('marks expired the requests nobody answered in time, and deletes none', async () => {
+    const repo = make();
+    await repo.createRequest(request('old', { expiresAt: new Date('2026-12-01T00:00:00Z') }));
+    await repo.createRequest(request('answered', { expiresAt: new Date('2026-11-30T00:00:00Z') }));
+    await repo.createRequest(request('recent', { expiresAt: new Date('2026-12-01T00:10:00Z'), agentDid: 'did:web:a:agents:2' }));
+    await repo.transitionRequest('old', 'pending', { pageTokenHash: 'h' });
+    await repo.transitionRequest('answered', 'pending', { status: 'approved', consentId: 'urn:zcap:1' });
+    expect(await repo.expireRequests(new Date('2026-11-29T00:00:00Z'))).toBe(0);
+    // At that very moment a request has expired; one already answered keeps its answer.
+    expect(await repo.expireRequests(new Date('2026-12-01T00:00:00Z'))).toBe(1);
+    expect(await repo.findRequest('old')).toMatchObject({ status: 'expired', pageTokenHash: null });
+    expect(await repo.findRequest('answered')).toMatchObject({ status: 'approved', consentId: 'urn:zcap:1' });
+    expect(await repo.findRequest('recent')).toMatchObject({ status: 'pending' });
+    expect(await repo.expireRequests(new Date('2026-12-01T00:00:00Z'))).toBe(0);
+    expect(await repo.hasRequestForAgent('did:web:a:agents:1')).toBe(true);
+  });
+
   it('keeps user keys per (service, user), newest live one first, and marks them shredded once', async () => {
     const repo = make();
     const first = await repo.createUserKey({ did: 'did:key:z1', kid: 'did:key:z1#z1', serviceDid: 'did:web:s', serviceUserRef: 'u' });
@@ -155,26 +158,6 @@ describe.each(backends)('consent repository (%s)', (_name, make) => {
     expect((await repo.listLiveUserKeys()).map((key) => key.did)).toEqual(['did:key:z1', 'did:key:z3']);
   });
 
-  it('records consents, updates them and lists them by any filter, oldest first', async () => {
-    const repo = make();
-    const created = await repo.createConsent(consent('c1'));
-    expect(created).toMatchObject({ id: 'c1', withdrawnAt: null, allowedAction: ['orders:read'], caveats: [{ type: 'Expiry' }], consentType: 'user-signed', hopLifetimeSeconds: null });
-    await expect(repo.createConsent(consent('c1'))).rejects.toThrow();
-    await repo.createConsent(consent('c2', { agentDid: 'did:web:a:agents:2', caveats: null, hopLifetimeSeconds: 60 }));
-    await repo.createConsent(consent('c3', { userDid: 'did:key:z6Mkuser2', serviceDid: 'did:web:other' }));
-    expect(await repo.findConsent('c2')).toMatchObject({ caveats: null, hopLifetimeSeconds: 60 });
-    expect(await repo.findConsent('none')).toBeNull();
-    const at = new Date('2026-12-01T02:00:00Z');
-    const updated = await repo.updateConsent('c1', { withdrawnAt: at, latestHopId: 'urn:zcap:2', lastHopUntil: at });
-    expect(updated).toMatchObject({ latestHopId: 'urn:zcap:2' });
-    expect(updated.withdrawnAt?.toISOString()).toBe(at.toISOString());
-    expect((await repo.updateConsent('c2', {})).id).toBe('c2');
-    await expect(repo.updateConsent('none', { withdrawnAt: at })).rejects.toThrow();
-    expect((await repo.listConsents({})).map((row) => row.id)).toEqual(['c1', 'c2', 'c3']);
-    expect((await repo.listConsents({ userDid: 'did:key:z6Mkuser1' })).map((row) => row.id)).toEqual(['c1', 'c2']);
-    expect((await repo.listConsents({ userDid: 'did:key:z6Mkuser1', agentDid: 'did:web:a:agents:2' })).map((row) => row.id)).toEqual(['c2']);
-    expect((await repo.listConsents({ serviceDid: 'did:web:other', serviceUserRef: 'sha256:u1', agentDid: undefined })).map((row) => row.id)).toEqual(['c3']);
-  });
 });
 
 describe('consent storage drivers', () => {
@@ -188,11 +171,9 @@ describe('consent storage drivers', () => {
   });
 
   it('reads Prisma rows whose JSON members are missing as empty', async () => {
-    const prisma = fakePrisma() as unknown as { userConsent: { create(args: unknown): Promise<unknown> }; consentRequest: { create(args: unknown): Promise<unknown> } };
-    await prisma.userConsent.create({ data: { ...consent('c9'), allowedAction: 'not-an-array', caveats: 'x' } });
+    const prisma = fakePrisma() as unknown as { consentRequest: { create(args: unknown): Promise<unknown> } };
     await prisma.consentRequest.create({ data: { ...request('r9'), display: undefined } });
     const driver = new PrismaConsentStorageDriver(prisma as unknown as PrismaClient);
-    expect(await driver.findConsent('c9')).toMatchObject({ allowedAction: [], caveats: null });
     expect((await driver.findRequest('r9'))?.display).toBeNull();
   });
 });

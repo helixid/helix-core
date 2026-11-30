@@ -14,9 +14,17 @@
  * default is the admin key (`x-admin-api-key`), as in the open-source build;
  * a build with accounts passes its own (helix-server-enterprise lets an
  * account act on the agents, services and hops it owns). The same routes
- * serve every agent, whoever holds its key (story F-3): a hop is signed by
- * its issuer, which Helix can do for the Helix issuer, a did_keys key or a
- * custodial (KeyStore) subject; a self-custody agent signs its own hops.
+ * serve every agent, whoever holds its key: a hop is signed by its issuer,
+ * which Helix can do for a did_keys key or a custodial (KeyStore) subject; a
+ * self-custody agent signs its own hops.
+ *
+ * Helix never creates the first link of a chain here. A chain starts either
+ * at consent, where the user's own key signs the grant
+ * (`CredentialService.issueUserRootHop`), or with a hand-off an agent signs
+ * itself in its SDK, of which Helix keeps a copy (`POST
+ * /v1/status-list/links`, `CredentialService.registerLink`). These routes add
+ * a link under a stored one, read a chain, and revoke a link with everything
+ * below it.
  *
  * `agentRoutes` registers this plugin unless told not to, so the paths are
  * unchanged for the servers that already serve them.
@@ -32,7 +40,6 @@ export type CredentialRouteAction =
   | { action: 'readCredentials'; agentDid: string }
   | { action: 'attest'; agentDid: string }
   | { action: 'revokeAttestation'; agentDid: string; capability: string }
-  | { action: 'issueRootHop'; issuer: string; invoker: string; invocationTarget: string }
   | { action: 'issueHop'; parentId: string; delegator: string; invoker: string; chain: SignedDelegationHop[] }
   | { action: 'readChain'; hopId: string; chain: SignedDelegationHop[] }
   | { action: 'revokeHop'; hopId: string; chain: SignedDelegationHop[] };
@@ -136,8 +143,9 @@ const credentialRoutes: FastifyPluginAsync<CredentialRouteOptions> = async (fast
   });
 
   // POST /agents/:did/attestations - issue one attestation. Body is either
-  // `{ capability }` (Helix issuer signs) or `{ attestation }` (an owner
-  // signed it through the SDK; verified, then kept).
+  // `{ capability }` (the agent's controller signs: the DID that issued its
+  // identity credential) or `{ attestation }` (an owner signed it through the
+  // SDK; verified, then kept).
   fastify.post('/agents/:did/attestations', async (request, reply) => {
     try {
       adminFirst(request);
@@ -174,37 +182,6 @@ const credentialRoutes: FastifyPluginAsync<CredentialRouteOptions> = async (fast
       await gate(request, { action: 'revokeAttestation', agentDid: params.did, capability });
       const revokedVcIds = await credentials().revokeAttestation(params.did, capability, request.id);
       return reply.code(200).send({ agentDid: params.did, capability, revokedVcIds });
-    } catch (error) {
-      return sendError(request, reply, error);
-    }
-  });
-
-  // POST /grants - a root delegation hop: parentCapability is the resource
-  // itself. Signed by `issuer` (the Helix issuer, or a DID whose key Helix
-  // holds: did_keys, or a custodial subject's KeyStore key); the user-signed
-  // root of story L3-H takes this place at consent.
-  fastify.post('/grants', async (request, reply) => {
-    try {
-      adminFirst(request);
-      const body = (request.body ?? {}) as Record<string, unknown>;
-      const issuer = requireString(body, 'issuer');
-      const invoker = requireString(body, 'invoker');
-      const invocationTarget = requireString(body, 'invocationTarget');
-      const allowedAction = requireStringArray(body['allowedAction'], 'allowedAction');
-      const caveats = optionalCaveats(body['caveats']);
-      await gate(request, { action: 'issueRootHop', issuer, invoker, invocationTarget });
-      const hop = await credentials().issueRootHop(
-        {
-          issuer,
-          invoker,
-          invocationTarget,
-          allowedAction,
-          ...(caveats === undefined ? {} : { caveats }),
-          ...(typeof body['validUntil'] === 'string' ? { validUntil: body['validUntil'] } : {}),
-        },
-        request.id,
-      );
-      return reply.code(201).send({ hop });
     } catch (error) {
       return sendError(request, reply, error);
     }

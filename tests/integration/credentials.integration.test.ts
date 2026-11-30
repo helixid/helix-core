@@ -9,16 +9,18 @@ import {
   ErrorCode,
   HelixError,
   buildCapabilityAttestation,
+  buildDelegationHop,
   derivePublicKey,
   evaluateDelegationChain,
   isCapabilityAttestation,
   isDelegationHop,
-  isIdentityCredential,
   publicKeyToMultibase,
   resolveDID,
+  rootHopInput,
   verifyCapabilityAttestation,
-  verifyIdentityCredential,
+  type BuildDelegationHopInput,
   type JwsDidDocument,
+  type SignedDelegationHop,
 } from '../../src/core/index.js';
 import { AgentRepository } from '../../src/repositories/agent.repository.js';
 import { DidKeyRepository } from '../../src/repositories/did-key.repository.js';
@@ -36,6 +38,10 @@ const ISSUER_KEY = 'a'.repeat(64);
 const OWNER_KEY = 'b'.repeat(64);
 const ISSUER_DID = `did:key:${publicKeyToMultibase(derivePublicKey(ISSUER_KEY))}`;
 const OWNER_DID = `did:key:${publicKeyToMultibase(derivePublicKey(OWNER_KEY))}`;
+// The agent that starts the chains below with a hand-off it signs itself, in its SDK.
+const STARTER_KEY = 'c'.repeat(64);
+const STARTER_DID = `did:key:${publicKeyToMultibase(derivePublicKey(STARTER_KEY))}`;
+const starterSigner = new EnvSigner({ did: STARTER_DID, envVar: 'K', env: { K: STARTER_KEY } });
 const LIST_URL = 'http://localhost:3000/v1/status-list/helix-status-list-1';
 const RESOURCE = 'did:web:service.example:orders';
 // What the server resolves with: a did:key under both its W3C method id and Helix's `#key-1`.
@@ -61,6 +67,7 @@ function makeApp(withCredentials = true, hook?: { authorize: (request: unknown, 
         await vcRepository.revokeVc(vcId, 'helix-status-list-1', 'list');
         return { vcId, revoked: true, revokedAt: new Date().toISOString() };
       },
+      ownsEntry: async () => true,
     },
     didService,
     new EnvSigner({ did: ISSUER_DID, envVar: 'TEST_ISSUER_KEY', env: { TEST_ISSUER_KEY: ISSUER_KEY } }),
@@ -83,39 +90,67 @@ function makeApp(withCredentials = true, hook?: { authorize: (request: unknown, 
 type App = ReturnType<typeof makeApp>;
 const admin = { 'x-admin-api-key': ADMIN };
 
-async function onboard(app: App, scopes: string[], ownerDid?: string) {
+async function onboard(app: App, scopes: string[]) {
   const token = (await app.inject({ method: 'POST', url: '/v1/enrollment-tokens', payload: { agentName: 'orders-agent', requestedScopes: scopes } })).json().token as string;
-  const response = await app.inject({ method: 'POST', url: '/v1/agents', payload: { enrollmentToken: token, ...(ownerDid ? { ownerDid } : {}) } });
-  expect(response.statusCode).toBe(201);
-  return response.json() as { agentDid: string; identity: Record<string, unknown>; attestations: Record<string, unknown>[] };
+  const response = await app.inject({ method: 'POST', url: '/v1/agents', payload: { enrollmentToken: token } });
+  expect(response.statusCode, response.body).toBe(201);
+  return response.json() as { agentDid: string; attestations: Record<string, unknown>[] };
+}
+
+let handOffIndex = 1000;
+/**
+ * The first link of a chain: a hand-off the starter signed itself in its SDK, of which Helix keeps a copy
+ * (`registerLink`, served as POST /v1/status-list/links, not mounted here). Helix creates no first link.
+ */
+async function handOff(app: App, invoker: string, overrides: Partial<BuildDelegationHopInput> = {}): Promise<SignedDelegationHop> {
+  const link = await signHandOff(invoker, overrides);
+  await servicesOf.get(app)!.credentialService.registerLink(link, STARTER_DID, resolve, 'req');
+  return link;
+}
+
+function signHandOff(invoker: string, overrides: Partial<BuildDelegationHopInput> = {}): Promise<SignedDelegationHop> {
+  return buildDelegationHop(
+    rootHopInput({
+      invoker,
+      invocationTarget: RESOURCE,
+      allowedAction: ['read:orders'],
+      validUntil: new Date(Date.now() + 86_400_000).toISOString(),
+      statusEntry: { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: String((handOffIndex += 1)), statusListCredential: LIST_URL },
+      onBehalfOf: STARTER_DID,
+      issuerType: 'agent',
+      ...overrides,
+    }),
+    starterSigner,
+  );
 }
 
 describe('POST /v1/agents', () => {
-  it('returns an identity with no scopes and one attestation per scope, all valid against their schemas and proofs', async () => {
+  it('returns one attestation per scope and no identity credential, each valid against its schema and proof, with the depth limit', async () => {
     const app = makeApp();
-    const { agentDid, identity, attestations } = await onboard(app, ['read:orders', 'read:catalog'], OWNER_DID);
-    expect(Object.keys(identity.credentialSubject as object).sort()).toEqual(['id', 'name', 'responsibleParty']);
-    expect(identity.credentialSubject).toEqual({ id: agentDid, name: 'orders-agent', responsibleParty: OWNER_DID });
-    expect(isIdentityCredential(identity)).toBe(true);
-    expect((await verifyIdentityCredential(identity, resolve, { agentDid })).ok).toBe(true);
-    expect(attestations.map((a) => (a.credentialSubject as { capability: string }).capability)).toEqual(['read:orders', 'read:catalog']);
+    const response = await onboard(app, ['read:orders', 'read:catalog']);
+    const { agentDid, attestations } = response;
+    expect(Object.keys(response).sort()).toEqual(['agentDid', 'attestations']);
+    expect(attestations.map((a) => a.credentialSubject)).toEqual([
+      { id: agentDid, capability: 'read:orders', maxDelegationDepth: 0 },
+      { id: agentDid, capability: 'read:catalog', maxDelegationDepth: 0 },
+    ]);
     for (const attestation of attestations) {
       expect(isCapabilityAttestation(attestation)).toBe(true);
       expect((await verifyCapabilityAttestation(attestation, resolve, { subjectDid: agentDid })).ok).toBe(true);
+      // The agent's DID document here names no controller, so the Helix issuer signs.
+      expect(attestation['issuer']).toBe(ISSUER_DID);
     }
-    // The responsible party is the Helix issuer when the request names no owner.
-    const second = await onboard(app, ['read:orders']);
-    expect((second.identity.credentialSubject as { responsibleParty: string }).responsibleParty).toBe(ISSUER_DID);
   });
 
-  it('keeps POST /v1/onboard answering { agentDid, vcId } with the identity id', async () => {
+  it('keeps POST /v1/onboard answering { agentDid, vcId } with the first attestation id', async () => {
     const app = makeApp();
     const token = (await app.inject({ method: 'POST', url: '/v1/enrollment-tokens', payload: { agentName: 'a', requestedScopes: ['read:orders'] } })).json().token as string;
     const response = await app.inject({ method: 'POST', url: '/v1/onboard', payload: { enrollmentToken: token } });
     expect(response.statusCode).toBe(201);
     expect(Object.keys(response.json()).sort()).toEqual(['agentDid', 'vcId']);
     const credentials = (await app.inject({ method: 'GET', url: `/v1/agents/${encodeURIComponent(response.json().agentDid)}/credentials`, headers: admin })).json();
-    expect(credentials.identity.vcId).toBe(response.json().vcId);
+    expect(credentials).not.toHaveProperty('identity');
+    expect(credentials.attestations[0].vcId).toBe(response.json().vcId);
   });
 
   it('relays an onboarding failure', async () => {
@@ -127,14 +162,13 @@ describe('POST /v1/agents', () => {
 });
 
 describe('attestations', () => {
-  it('revoking one scope leaves the identity valid and drops only that scope; the Helix copy shows it revoked', async () => {
+  it('revoking one scope drops only that scope; the Helix copy shows it revoked', async () => {
     const app = makeApp();
-    const { agentDid, identity } = await onboard(app, ['read:orders', 'write:orders']);
+    const { agentDid } = await onboard(app, ['read:orders', 'write:orders']);
     const revoke = await app.inject({ method: 'DELETE', url: `/v1/agents/${encodeURIComponent(agentDid)}/attestations/${encodeURIComponent('write:orders')}`, headers: admin });
     expect(revoke.statusCode).toBe(200);
     expect(revoke.json()).toMatchObject({ agentDid, capability: 'write:orders', revokedVcIds: [expect.any(String)] });
     const copies = (await app.inject({ method: 'GET', url: `/v1/agents/${encodeURIComponent(agentDid)}/credentials`, headers: admin })).json();
-    expect(copies.identity).toMatchObject({ vcId: identity.id, status: 'active' });
     const statusByScope = Object.fromEntries(
       copies.attestations.map((a: { status: string; credential: { credentialSubject: { capability: string } } }) => [a.credential.credentialSubject.capability, a.status]),
     );
@@ -150,7 +184,7 @@ describe('attestations', () => {
     const url = `/v1/agents/${encodeURIComponent(agentDid)}/attestations`;
     const issued = await app.inject({ method: 'POST', url, headers: admin, payload: { capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z' } });
     expect(issued.statusCode).toBe(201);
-    expect(issued.json().attestation).toMatchObject({ issuer: ISSUER_DID, validUntil: '2027-01-01T00:00:00.000Z', credentialSubject: { id: agentDid, capability: 'read:catalog' } });
+    expect(issued.json().attestation).toMatchObject({ issuer: ISSUER_DID, validUntil: '2027-01-01T00:00:00.000Z', credentialSubject: { id: agentDid, capability: 'read:catalog', maxDelegationDepth: 0 } });
     const ownerSigner = new EnvSigner({ did: OWNER_DID, envVar: 'K', env: { K: OWNER_KEY } });
     const signed = await buildCapabilityAttestation(
       { subjectDid: agentDid, capability: 'write:orders', validUntil: '2027-01-01T00:00:00Z', statusEntry: { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '77', statusListCredential: LIST_URL } },
@@ -174,17 +208,10 @@ describe('grants (delegation hops)', () => {
     const parent = await onboard(app, ['read:orders', 'write:orders']);
     const child = await onboard(app, ['read:orders']);
     const grandchild = await onboard(app, ['read:orders']);
-    // The child's identity is Helix-issued once; authority arrives as hops.
-    expect(child.identity.issuer).toBe(ISSUER_DID);
+    // The child's attestations say what it may claim; authority arrives as hops.
+    expect(child.attestations[0]!['issuer']).toBe(ISSUER_DID);
 
-    const root = await app.inject({
-      method: 'POST',
-      url: '/v1/grants',
-      headers: admin,
-      payload: { issuer: ISSUER_DID, invoker: parent.agentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders', 'write:orders'], caveats: [{ type: 'MaxAmount', limit: '100', currency: 'USD' }], validUntil: '2027-01-01T00:00:00Z' },
-    });
-    expect(root.statusCode).toBe(201);
-    const rootHop = root.json().hop;
+    const rootHop = await handOff(app, parent.agentDid, { allowedAction: ['read:orders', 'write:orders'], caveats: [{ type: 'MaxAmount', limit: '100', currency: 'USD' }], validUntil: '2027-01-01T00:00:00Z' });
     expect(isDelegationHop(rootHop)).toBe(true);
 
     const hop = await app.inject({ method: 'POST', url: `/v1/grants/${encodeURIComponent(rootHop.id)}/hops`, headers: admin, payload: { invoker: child.agentDid, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '50', currency: 'USD' }] } });
@@ -218,29 +245,23 @@ describe('grants (delegation hops)', () => {
     expect((await app.inject({ method: 'DELETE', url: '/v1/grants/urn:zcap:missing', headers: admin })).statusCode).toBe(404);
   });
 
-  it('refuses a root or child hop to a revoked or deactivated agent with a 4xx before anything is signed', async () => {
+  it('refuses a child hop to a revoked agent (its DID deactivated) with 410 before anything is signed, and keeps no hand-off to one', async () => {
     const app = makeApp();
     const { credentialService, didService } = servicesOf.get(app)!;
     const parent = await onboard(app, ['read:orders']);
-    const root = (await app.inject({ method: 'POST', url: '/v1/grants', headers: admin, payload: { issuer: ISSUER_DID, invoker: parent.agentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] } })).json().hop;
+    const root = await handOff(app, parent.agentDid);
     const child = await onboard(app, ['read:orders']);
-    // The DID service mock gives every agent the same DID, so revoking the agent means revoking each identity held for it.
-    for (let current = (await credentialService.listAgentCredentials(child.agentDid)).identity; current?.status === 'active'; current = (await credentialService.listAgentCredentials(child.agentDid)).identity) {
-      await credentialService.revokeVC(current.vcId, 'req');
-    }
+    // The agent is revoked: its attestations through the credential service, its DID deactivated (here through the DID service mock).
+    // (The DID service mock gives every agent the same DID, so the parent's attestation goes too.)
+    expect((await credentialService.revokeAgent(child.agentDid, 'req')).attestations).toHaveLength(2);
     const signerFor = vi.spyOn(credentialService, 'signerFor');
-    const hop = await app.inject({ method: 'POST', url: `/v1/grants/${encodeURIComponent(root.id)}/hops`, headers: admin, payload: { invoker: child.agentDid, allowedAction: ['read:orders'] } });
-    expect(hop.statusCode).toBe(404);
-    expect(hop.json().error).toMatchObject({ code: ErrorCode.AGENT_ACTIVE_CREDENTIAL_NOT_FOUND, message: expect.stringContaining(child.agentDid) });
-    const rootToRevoked = await app.inject({ method: 'POST', url: '/v1/grants', headers: admin, payload: { issuer: ISSUER_DID, invoker: child.agentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] } });
-    expect(rootToRevoked.statusCode).toBe(404);
-    expect(rootToRevoked.json().error.code).toBe(ErrorCode.AGENT_ACTIVE_CREDENTIAL_NOT_FOUND);
-
     vi.spyOn(didService, 'resolveDID').mockRejectedValue(new HelixError(ErrorCode.DID_DEACTIVATED, 'DID is deactivated', 410));
-    const toDeactivated = await app.inject({ method: 'POST', url: '/v1/grants', headers: admin, payload: { issuer: ISSUER_DID, invoker: 'did:key:z6MkDeactivated', invocationTarget: RESOURCE, allowedAction: ['read:orders'] } });
-    expect(toDeactivated.statusCode).toBe(410);
-    expect(toDeactivated.json().error.code).toBe(ErrorCode.DID_DEACTIVATED);
+    const hop = await app.inject({ method: 'POST', url: `/v1/grants/${encodeURIComponent(root.id)}/hops`, headers: admin, payload: { invoker: child.agentDid, allowedAction: ['read:orders'] } });
+    expect(hop.statusCode).toBe(410);
+    expect(hop.json().error).toMatchObject({ code: ErrorCode.DID_DEACTIVATED, message: expect.stringContaining(child.agentDid) });
+    await expect(handOff(app, 'did:key:z6MkDeactivated')).rejects.toMatchObject({ code: ErrorCode.DID_DEACTIVATED, httpStatus: 410 });
     expect(signerFor).not.toHaveBeenCalled();
+    expect((await credentialService.listAgentCredentials('did:key:z6MkDeactivated')).hops).toEqual([]);
   });
 
   it('refuses a hop below an agent whose maxDelegationDepth it would exceed with 400 MAX_DELEGATION_DEPTH_EXCEEDED', async () => {
@@ -249,19 +270,19 @@ describe('grants (delegation hops)', () => {
     const parent = await onboard(app, ['read:orders']);
     const child = await onboard(app, ['read:orders']);
     credentialService.attachCustodialKeys({ signerFor: async () => undefined, isActiveAgent: async () => true, maxDelegationDepthOf: async (did) => (did === parent.agentDid ? 0 : undefined) });
-    const root = await app.inject({ method: 'POST', url: '/v1/grants', headers: admin, payload: { issuer: ISSUER_DID, invoker: parent.agentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] } });
-    expect(root.statusCode).toBe(201);
-    const hop = await app.inject({ method: 'POST', url: `/v1/grants/${encodeURIComponent(root.json().hop.id)}/hops`, headers: admin, payload: { invoker: child.agentDid, allowedAction: ['read:orders'] } });
+    const root = await handOff(app, parent.agentDid);
+    const hop = await app.inject({ method: 'POST', url: `/v1/grants/${encodeURIComponent(root.id)}/hops`, headers: admin, payload: { invoker: child.agentDid, allowedAction: ['read:orders'] } });
     expect(hop.statusCode).toBe(400);
     expect(hop.json().error).toMatchObject({ code: 'MAX_DELEGATION_DEPTH_EXCEEDED', message: expect.stringContaining('allows 0 delegation hop(s) below it') });
   });
 
-  it('validates the root body and gates every route on the admin key', async () => {
+  it('serves no route that starts a chain, and gates every route on the admin key', async () => {
     const app = makeApp();
-    expect((await app.inject({ method: 'POST', url: '/v1/grants', headers: admin, payload: { invoker: 'did:key:z6Mk1', invocationTarget: RESOURCE, allowedAction: [] } })).json().error.message).toContain('issuer is required');
-    expect((await app.inject({ method: 'POST', url: '/v1/grants', headers: admin, payload: { issuer: 'did:key:z6MkNobody', invoker: 'did:key:z6Mk1', invocationTarget: RESOURCE, allowedAction: [] } })).statusCode).toBe(404);
+    // POST /v1/grants is gone: Helix creates no first link, with the admin key or without.
+    const payload = { issuer: ISSUER_DID, invoker: 'did:key:z6Mk1', invocationTarget: RESOURCE, allowedAction: ['read:orders'] };
+    expect((await app.inject({ method: 'POST', url: '/v1/grants', headers: admin, payload })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'POST', url: '/v1/grants', payload })).statusCode).toBe(404);
     for (const [method, url] of [
-      ['POST', '/v1/grants'],
       ['POST', '/v1/grants/x/hops'],
       ['GET', '/v1/grants/x/chain'],
       ['DELETE', '/v1/grants/x'],
@@ -285,7 +306,7 @@ describe('credential routes behind a host authorize hook (F-3 parity: an account
     const hook = {
       actions: [] as CredentialRouteAction[],
       authorize: (_request: unknown, action: CredentialRouteAction) => {
-        const did = 'agentDid' in action ? action.agentDid : action.action === 'issueRootHop' ? action.issuer : action.action === 'issueHop' ? action.delegator : action.chain[0]?.issuer;
+        const did = 'agentDid' in action ? action.agentDid : action.action === 'issueHop' ? action.delegator : action.chain[0]?.issuer;
         if (did === undefined || !owners.has(did)) throw Object.assign(new Error('not yours'), { code: 'VC_NOT_FOUND', httpStatus: 404 });
       },
     };
@@ -294,7 +315,7 @@ describe('credential routes behind a host authorize hook (F-3 parity: an account
     // The mock DID service gives every onboarded agent the same DID; "someone else's" is a DID the hook does not own.
     const parent = await onboard(app as App, ['read:orders']);
     const child = { agentDid: 'did:key:z6MkSomeoneElsesAgent' };
-    owners.add(ISSUER_DID);
+    owners.add(STARTER_DID);
     owners.add(parent.agentDid);
 
     const listed = await app.inject({ method: 'GET', url: `/v1/agents/${encodeURIComponent(parent.agentDid)}/credentials` });
@@ -303,11 +324,9 @@ describe('credential routes behind a host authorize hook (F-3 parity: an account
     expect((await app.inject({ method: 'POST', url: `/v1/agents/${encodeURIComponent(parent.agentDid)}/attestations`, payload: { capability: 'read:catalog' } })).statusCode).toBe(201);
     expect((await app.inject({ method: 'DELETE', url: `/v1/agents/${encodeURIComponent(parent.agentDid)}/attestations/read%3Acatalog` })).statusCode).toBe(200);
 
-    const root = await app.inject({ method: 'POST', url: '/v1/grants', payload: { issuer: ISSUER_DID, invoker: parent.agentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] } });
-    expect(root.statusCode, root.body).toBe(201);
-    const rootId = root.json().hop.id as string;
-    const refusedRoot = await app.inject({ method: 'POST', url: '/v1/grants', payload: { issuer: child.agentDid, invoker: parent.agentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] } });
-    expect(refusedRoot.statusCode).toBe(404);
+    // The chain starts with the starter's hand-off, which Helix keeps; no route creates a first link.
+    const rootId = (await handOff(app, parent.agentDid)).id;
+    expect((await app.inject({ method: 'POST', url: '/v1/grants', payload: { issuer: STARTER_DID, invoker: parent.agentDid, invocationTarget: RESOURCE, allowedAction: ['read:orders'] } })).statusCode).toBe(404);
     // The parent's invoker (parent agent, a did_keys custodial key) re-delegates.
     const hop = await app.inject({ method: 'POST', url: `/v1/grants/${encodeURIComponent(rootId)}/hops`, payload: { invoker: child.agentDid, allowedAction: ['read:orders'] } });
     expect(hop.statusCode, hop.body).toBe(201);
@@ -317,12 +336,12 @@ describe('credential routes behind a host authorize hook (F-3 parity: an account
     expect((await app.inject({ method: 'DELETE', url: `/v1/grants/${encodeURIComponent(rootId)}` })).statusCode).toBe(200);
 
     expect(hook.actions.map((action) => action.action)).toEqual([
-      'readCredentials', 'readCredentials', 'attest', 'revokeAttestation', 'issueRootHop', 'issueRootHop', 'issueHop', 'readChain', 'revokeHop',
+      'readCredentials', 'readCredentials', 'attest', 'revokeAttestation', 'issueHop', 'readChain', 'revokeHop',
     ]);
     const issueHop = hook.actions.find((action) => action.action === 'issueHop') as Extract<CredentialRouteAction, { action: 'issueHop' }>;
     expect(issueHop).toMatchObject({ parentId: rootId, delegator: parent.agentDid, invoker: child.agentDid });
     expect(issueHop.chain.map((entry) => entry.id)).toEqual([rootId]);
-    // The refused root issued nothing: one root, one hop.
+    // The parent holds the one hand-off given to it; the hop it issued went to the other agent.
     expect((await app.inject({ method: 'GET', url: `/v1/agents/${encodeURIComponent(parent.agentDid)}/credentials` })).json().hops).toHaveLength(1);
   });
 

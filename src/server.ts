@@ -48,7 +48,7 @@ import vcRoutes from './routes/vc/index.js';
 import statusListRoutes from './routes/status-list/index.js';
 import revocationRoutes from './routes/revocations/index.js';
 import eventRoutes from './routes/events/index.js';
-import verifyRoutes, { helixStatusListIssuers } from './routes/verify/index.js';
+import verifyRoutes from './routes/verify/index.js';
 import agentRoutes, { enrollmentOnboardingHandler } from './routes/agent/index.js';
 import entityCardRoutes from './routes/entity-card/index.js';
 import { credentialCardDetails, createEntityCardSource } from './services/entity-card/entity-card.source.js';
@@ -64,10 +64,9 @@ import { CustodyService } from './services/custody/custody.service.js';
 import { CustodyRecheckScheduler, custodyRecheckSettings } from './services/custody/custody-recheck.js';
 import custodyRoutes from './routes/custody/index.js';
 import { ConsentRepository } from './repositories/consent.repository.js';
-import { UserKeyService } from './services/consent/user-key.service.js';
+import { UserKeyService, userKeyGrantsFrom } from './services/consent/user-key.service.js';
 import { ConsentService } from './services/consent/consent.service.js';
-import { consentAgentScopes, consentServiceDirectory } from './services/consent/directory.js';
-import { actsOnUserConsent } from './services/consent/acts-on-user-consent.js';
+import { consentAgentName, consentAgentScopes, consentServiceDirectory } from './services/consent/directory.js';
 import consentRoutes from './routes/consent/index.js';
 
 const config = loadConfigFromEnv();
@@ -144,8 +143,10 @@ const vcService = new VCService(
   statusListCache,
   config.STATUS_LIST_CACHE_L1_TTL_SECONDS,
 );
-// Agent self-custody has been retired — every agent's private key is now
-// generated and held here, encrypted with this one shared master key. Unset
+// The legacy onboarding route (POST /v1/onboard) generates each agent's
+// private key here and holds it encrypted with this one shared master key
+// (agents made through the custody routes choose a Helix-held key or their
+// own, and keep it in the KeyStore instead). Unset
 // in dev falls back to a random per-process key (fine for local dev; means
 // encrypted DidKey rows don't survive a restart in that mode) — same
 // pattern as HOSTED_ACCESS_TOKEN_SECRET below it.
@@ -245,7 +246,7 @@ const custodyService = new CustodyService({
   host: config.DID_DOMAIN,
   didCache,
   recheck: custodyRecheckSettings(config),
-  credentialDetails: credentialCardDetails(vcService, { actsOnUserConsent: (did) => agentActsOnUserConsent(did) }),
+  credentialDetails: credentialCardDetails(vcService),
   // KYA-OS story C-E: rotations keep both keys for the overlap, then reissue and expire hops bound to the old kid.
   rotationOverlapSeconds: config.KEY_ROTATION_OVERLAP_SECONDS,
   hopReissuer: credentialService,
@@ -256,8 +257,8 @@ const custodyRecheck = new CustodyRecheckScheduler(custodyService, { tickSeconds
 // Services created through the custody routes sign consent grants through
 // the KeyStore (stories rule 8).
 serviceProviderService.attachCustodialKeys(custodyService);
-// Delegation hops Helix issues for a custodial agent or service (POST /v1/grants,
-// /v1/grants/:id/hops) are signed with its KeyStore key too.
+// Delegation hops Helix adds under a stored one for a custodial agent or service
+// (POST /v1/grants/:id/hops) are signed with its KeyStore key too.
 credentialService.attachCustodialKeys(custodyService);
 // KYA-OS story L3-C: a custodial issuer's own status list is signed through its KeyStore key too.
 statusListPublisher.attachCustodialKeys(custodyService);
@@ -265,7 +266,7 @@ statusListPublisher.attachCustodialKeys(custodyService);
 // KYA-OS story L3-H: the root of a consent chain is signed by the user's pairwise did:key
 // (KeyStore, subjectType consent), only on the user's click on the consent page.
 const consentRepository = new ConsentRepository(prisma, sqlite);
-const userKeyService: UserKeyService = new UserKeyService({ repo: consentRepository, keyStore, audit: auditTrail });
+const userKeyService: UserKeyService = new UserKeyService({ repo: consentRepository, keyStore, grantsOf: userKeyGrantsFrom(credentialService), audit: auditTrail });
 const consentService = new ConsentService({
   repo: consentRepository,
   userKeys: userKeyService,
@@ -275,14 +276,13 @@ const consentService = new ConsentService({
   apiBaseUrl: config.API_BASE_URL,
   serviceOf: consentServiceDirectory({ services: serviceRepository, custody: custodyService }),
   agentScopesOf: consentAgentScopes(serviceProviderService),
+  agentNameOf: consentAgentName(custodyService),
   audit: auditTrail,
   requestTtlSeconds: config.CONSENT_REQUEST_TTL_SECONDS,
   maxWindowSeconds: config.CONSENT_MAX_WINDOW_SECONDS,
 });
-// Cards of agents acting on user consent leave responsibleParty out (L3-H): each chain's root is its own.
-// That covers an agent given a hop under a user's consent by another agent, too.
-const agentActsOnUserConsent = actsOnUserConsent({ consents: consentRepository, credentials: credentialService });
-const consentCardDetails = credentialCardDetails(vcService, { actsOnUserConsent: agentActsOnUserConsent });
+// An agent's card carries its active capability attestations; it has no identity credential.
+const agentCardDetails = credentialCardDetails(vcService);
 
 const app = Fastify({
   logger: {
@@ -375,7 +375,6 @@ await app.register(didWebRoutes, { issuerDid: config.HELIX_ISSUER_DID, didDomain
 await app.register(vcRoutes, {
   prefix: '/v1/vcs',
   vcService,
-  credentialService,
   statusLists: statusListService,
   adminApiKey: config.HELIX_ADMIN_API_KEY,
 });
@@ -383,6 +382,14 @@ await app.register(statusListRoutes, {
   prefix: '/v1/status-list',
   statusLists: statusListService,
   adminApiKey: config.HELIX_ADMIN_API_KEY,
+  // An agent of this deployment claims an entry on its own list for a hand-off link it signs itself.
+  signedEntryClaims: {
+    resolveDid: resolvePublicDid,
+    apiBaseUrl: config.API_BASE_URL,
+    mayClaim: async (did) => (await consentAgentScopes(serviceProviderService)(did)) !== undefined,
+    // The copy of each link an agent signs itself is kept, as for every credential Helix signs.
+    storeLink: (link, signerDid, requestId) => credentialService.registerLink(link, signerDid, resolvePublicDid, requestId),
+  },
 });
 // KYA-OS story L3-C: signed revocation requests, cascading, and the revocation signal (SSE + RFC 8935 push).
 await app.register(revocationRoutes, {
@@ -393,10 +400,10 @@ await app.register(revocationRoutes, {
 });
 await app.register(eventRoutes, { prefix: '/v1/events', signals: revocationSignals, adminApiKey: config.HELIX_ADMIN_API_KEY });
 // KYA-OS story F-2: the local verifier over HTTP; /v1/vp/verify is retired. It reads no database.
+// No status-list binding: the list behind an agent's card is signed by the controller its DID document names.
 await app.register(verifyRoutes, {
   prefix: '/v1/verify',
   allowLoopbackHttp: config.NODE_ENV !== 'production',
-  statusListIssuers: helixStatusListIssuers(config.HELIX_ISSUER_DID, config.API_BASE_URL),
 });
 await app.register(sessionRoutes, {
   prefix: '/v1/sessions',
@@ -443,7 +450,7 @@ await app.register(consentRoutes, {
   secureCookie: config.API_BASE_URL.startsWith('https:'),
 });
 // KYA-OS story C-A: /{path}/did.json, /{path}/card.json and /.well-known/kya-os-card.json; after the static routes, so the wildcard never shadows them.
-await app.register(entityCardRoutes, { source: createEntityCardSource({ host: config.DID_DOMAIN, didRepository, services: serviceRepository, details: (did) => custodyService.cardDetails(did), credentials: consentCardDetails }) });
+await app.register(entityCardRoutes, { source: createEntityCardSource({ host: config.DID_DOMAIN, didRepository, services: serviceRepository, details: (did) => custodyService.cardDetails(did), credentials: agentCardDetails }) });
 
 const shutdown = async (): Promise<void> => {
   app.log.info('Helix ID API shutting down...');

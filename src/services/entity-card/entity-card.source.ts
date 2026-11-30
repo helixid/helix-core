@@ -14,18 +14,19 @@
  * What a Helix-hosted Entity Card says, from Helix's records (KYA-OS story
  * C-A): the DID record gives the document, its first assertion key (`kid`,
  * `publicKeyJwk`) and the subject type; the agent and service records give
- * the name. The `revocation` entry is the agent identity VC's status entry
- * (story F-1 builds that credential) and `responsibleParty` / `principal`
- * come from the caller's records (L3-H's root hop): both arrive through the
- * optional `details` hook, so this source stays usable before those stories
- * land.
+ * the name; an agent's capabilities come from its capability attestations.
+ * An agent has no identity credential (Harish, 2026-11-30), so its card
+ * carries no agent-level `revocation` entry: a revoked agent's attestations
+ * are revoked and its DID deactivated, and the route answers 410. Members
+ * the caller's own records know (`responsibleParty`, `principal`, ...) arrive
+ * through the optional `details` hook.
  *
  * Serving is the route's job (`routes/entity-card`); this is the lookup
  * behind it, and the one place that reads a Helix database for a card. The
  * verify path never does (stories, rule 4).
  */
 
-import { CAPABILITY_ATTESTATION_TYPE, IDENTITY_CREDENTIAL_TYPE, type BuildEntityCardInput, type EntityType, type Level2Capability } from '../../core/index.js';
+import { CAPABILITY_ATTESTATION_TYPE, type BuildEntityCardInput, type EntityType, type Level2Capability } from '../../core/index.js';
 import type { EntityCardRecord, EntityCardSource } from '../../routes/entity-card/index.js';
 
 export interface EntityCardDetails {
@@ -53,8 +54,7 @@ export interface EntityCardSourceOptions {
   /**
    * What the agent's credentials say on its card, for members `details` does
    * not name: usually `credentialCardDetails`, so every agent Helix hosts,
-   * whoever holds its key, publishes its attestations, its responsible party
-   * and its revocation entry (F-3 parity).
+   * whoever holds its key, publishes its attestations (F-3 parity).
    */
   credentials?: ((did: string, subjectType: string) => Promise<EntityCardDetails | undefined>) | undefined;
 }
@@ -62,8 +62,6 @@ export interface EntityCardSourceOptions {
 /** What `credentialCardDetails` reads: the active credentials of a subject, of one type. */
 export interface ActiveCredentialStore {
   listActiveBySubjectDid(subjectDid: string, vcType?: string): Promise<Array<Record<string, unknown>>>;
-  /** The newest credential of the type whatever its status: a revoked identity still gives the card its `revocation`. */
-  latestBySubjectDid?(subjectDid: string, vcType: string): Promise<Record<string, unknown> | null>;
 }
 
 /**
@@ -86,55 +84,16 @@ export async function attestedCardCapabilities(store: ActiveCredentialStore, did
   return capabilities.length === 0 ? undefined : capabilities;
 }
 
-export interface CredentialCardOptions {
-  /**
-   * Story L3-H: whether the agent acts on user consent (a consent request
-   * named it). Its card then leaves `responsibleParty` out, so a verifier's
-   * root check falls to each chain's own root, the consenting user's did:key.
-   */
-  actsOnUserConsent?: ((agentDid: string) => Promise<boolean>) | undefined;
-  /**
-   * Own authority (four-clients, 2026-11-24): no agent card names a
-   * `responsibleParty`, so a service that opts in may accept an agent acting
-   * on its own attested capabilities without a chain. A chain the agent
-   * carries is still checked against its own root.
-   */
-  omitResponsibleParty?: boolean | undefined;
-}
-
 /**
  * An agent's card members from the credentials Helix holds for it (F-3
  * parity, Harish 2026-11-23): its active capability attestations
- * (`capabilities`), and from its newest active identity credential (F-1) the
- * `responsibleParty` it names and its status entry as the card's `revocation`
- * (C-A point 3); once the identity is revoked, the newest revoked one, so the
- * card keeps its `revocation` entry and verifiers see the bit set. Nothing for any other subject, or a member it has no
- * credential for.
+ * (`capabilities`). Nothing for any other subject, or for an agent with none.
  */
-export function credentialCardDetails(
-  store: ActiveCredentialStore,
-  options: CredentialCardOptions = {},
-): (did: string, subjectType: string) => Promise<EntityCardDetails | undefined> {
+export function credentialCardDetails(store: ActiveCredentialStore): (did: string, subjectType: string) => Promise<EntityCardDetails | undefined> {
   return async (did, subjectType) => {
     if (subjectType !== 'agent') return undefined;
-    const details: EntityCardDetails = {};
     const capabilities = await attestedCardCapabilities(store, did);
-    if (capabilities) details.capabilities = capabilities;
-    const ownIdentity = (vc: Record<string, unknown> | null | undefined): vc is Record<string, unknown> => (vc?.['credentialSubject'] as { id?: unknown } | undefined)?.id === did;
-    const active = (await store.listActiveBySubjectDid(did, IDENTITY_CREDENTIAL_TYPE)).filter(ownIdentity).at(-1);
-    // With no active identity, the newest one, revoked included: its status entry is how a
-    // verifier learns that the agent was revoked (Cleanup, Harish's pick A).
-    const latest = active ?? (await store.latestBySubjectDid?.(did, IDENTITY_CREDENTIAL_TYPE));
-    const identity = ownIdentity(latest) ? latest : undefined;
-    const party = (identity?.['credentialSubject'] as { responsibleParty?: unknown } | undefined)?.responsibleParty;
-    // Story L3-H (Harish, 2026-11-23): an agent acting on user consent has no single responsible party;
-    // each chain's own root (the user's did:key) is, so the card leaves it out.
-    if (typeof party === 'string' && party !== '' && options.omitResponsibleParty !== true && !(await options.actsOnUserConsent?.(did))) details.responsibleParty = party;
-    const status = identity?.['credentialStatus'] as { statusListCredential?: unknown; statusListIndex?: unknown } | undefined;
-    if (typeof status?.statusListCredential === 'string' && (typeof status.statusListIndex === 'string' || typeof status.statusListIndex === 'number')) {
-      details.revocation = { statusListCredential: status.statusListCredential, statusListIndex: String(status.statusListIndex) };
-    }
-    return Object.keys(details).length === 0 ? undefined : details;
+    return capabilities === undefined ? undefined : { capabilities };
   };
 }
 

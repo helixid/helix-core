@@ -13,9 +13,10 @@ import credentialRoutes from '../credentials/index.js';
 export interface AgentRouteOptions {
   agentService: IAgentService;
   /**
-   * Issues and revokes the split credentials of KYA-OS story F-1 (identity,
-   * capability attestations, delegation hops). Required for the /agents/:did
-   * credential routes and /grants; without it those routes answer 503.
+   * Issues and revokes the split credentials of KYA-OS story F-1 (capability
+   * attestations, delegation hops). Required for the /agents/:did
+   * credential routes and /grants/:id (hops, chain, revoke); without it those
+   * routes answer 503.
    */
   credentialService?: CredentialService | undefined;
   /** Required to call POST /agents/:did/vp — see that route's comment for why. */
@@ -28,7 +29,7 @@ export interface AgentRouteOptions {
   createAgentRoute?: boolean | undefined;
   /**
    * Whether this plugin registers the F-1 credential routes (`credentialRoutes`:
-   * /agents/:did/credentials, attestations, /grants) behind the admin key.
+   * /agents/:did/credentials, attestations, /grants/:id) behind the admin key.
    * False when the host registers them itself with its own `authorize`.
    */
   credentialRoutes?: boolean | undefined;
@@ -43,27 +44,24 @@ function sendError(request: FastifyRequest, reply: FastifyReply, error: unknown)
 
 /**
  * POST /agents with an enrollment token (story F-1): onboard a custodial agent
- * and return its identity credential plus one capability attestation per
- * requested scope. The request may carry `ownerDid`, the party that answers
- * for the agent (default: the Helix issuer DID).
+ * and return one capability attestation per requested scope. The agent has no
+ * identity credential (Harish, 2026-11-30).
  */
 export function enrollmentOnboardingHandler(
   agentService: Pick<IAgentService, 'onboardWithCustody'>,
 ): (request: FastifyRequest, reply: FastifyReply) => Promise<FastifyReply> {
   return async (request, reply) => {
     try {
-      const body = request.body as { enrollmentToken: string; domains?: string[]; ownerDid?: string };
+      const body = request.body as { enrollmentToken: string; domains?: string[] };
       const result = await agentService.onboardWithCustody(
         {
           enrollmentToken: body.enrollmentToken,
           ...(body.domains ? { domains: body.domains } : {}),
-          ...(body.ownerDid ? { ownerDid: body.ownerDid } : {}),
         },
         request.id,
       );
       return reply.code(201).send({
         agentDid: result.agentDid,
-        identity: result.identity,
         attestations: result.attestations,
       });
     } catch (error) {
@@ -80,6 +78,8 @@ const agentRoutes: FastifyPluginAsync<AgentRouteOptions> = async (fastify, optio
         requestedScopes: string[];
         requestedDomains?: string[];
         expiry?: number;
+        /** 0 to 5, default 0; the redeemed agent's base visas carry it. */
+        maxDelegationDepth?: number;
       };
       const result = await options.agentService.generateEnrollmentToken(body, request.id);
       return reply.code(201).send(result);
@@ -91,11 +91,13 @@ const agentRoutes: FastifyPluginAsync<AgentRouteOptions> = async (fastify, optio
     }
   });
 
-  // POST /onboard - single-call, server-custody onboarding. Agent
-  // self-custody has been retired: the agent no longer generates a keypair
-  // or submits a public key here — the server does, internally, and stores
-  // the resulting private key encrypted (see AgentService.onboardWithCustody).
-  // Only { agentDid, vcId } comes back; no key material ever does.
+  // POST /onboard - the legacy single-call onboarding. The agent does not
+  // generate a keypair or submit a public key here — the server does,
+  // internally, and stores the resulting private key encrypted (see
+  // AgentService.onboardWithCustody). An agent that holds its own key is
+  // created through the custody routes instead (POST /v1/agents).
+  // Only { agentDid, vcId } comes back (vcId: the first capability
+  // attestation, absent with no scopes); no key material ever does.
   fastify.post('/onboard', async (request, reply) => {
     try {
       const result = await options.agentService.onboardWithCustody(

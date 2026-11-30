@@ -56,7 +56,6 @@ describe('AgentService Unit Tests', () => {
 
     credentialService = {
       issuerDid: 'did:key:z6MkHelixIssuer',
-      issueIdentity: vi.fn().mockResolvedValue({ id: 'urn:uuid:identity', credentialSubject: {} }),
       issueAttestations: vi.fn().mockResolvedValue([]),
     };
 
@@ -123,6 +122,35 @@ describe('AgentService Unit Tests', () => {
         ).rejects.toMatchObject({ code: 'INVALID_EXPIRY', httpStatus: 400 });
         expect(repository.createEnrollmentToken).not.toHaveBeenCalled();
       });
+    });
+
+    describe('maxDelegationDepth', () => {
+      it('stores 0 when the request leaves it out', async () => {
+        await agentService.generateEnrollmentToken({ agentName: 'test', requestedScopes: ['read'] }, 'req-1');
+        expect(repository.createEnrollmentToken.mock.calls[0][0]).toMatchObject({ maxDelegationDepth: 0 });
+      });
+
+      it.each([0, 1, 5])('stores maxDelegationDepth=%s with the token', async (maxDelegationDepth) => {
+        await agentService.generateEnrollmentToken({ agentName: 'test', requestedScopes: ['read'], maxDelegationDepth }, 'req-1');
+        expect(repository.createEnrollmentToken.mock.calls[0][0]).toMatchObject({ maxDelegationDepth });
+      });
+
+      it.each([-1, 6, 1.5, Number.NaN, '2', null])(
+        'rejects maxDelegationDepth=%j as POST /v1/agents does, before anything is stored',
+        async (maxDelegationDepth) => {
+          await expect(
+            agentService.generateEnrollmentToken(
+              { agentName: 'test', requestedScopes: ['read'], maxDelegationDepth: maxDelegationDepth as number },
+              'req-1',
+            ),
+          ).rejects.toMatchObject({
+            code: 'VALIDATION_ERROR',
+            httpStatus: 400,
+            message: 'maxDelegationDepth must be a whole number from 0 to 5',
+          });
+          expect(repository.createEnrollmentToken).not.toHaveBeenCalled();
+        },
+      );
     });
   });
 

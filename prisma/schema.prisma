@@ -410,7 +410,8 @@ model UserKey {
   @@map("user_keys")
 }
 
-// What a user approved on the consent page (consentType user-signed).
+// Consents approved before 2026-11-28. Nothing new is written here: a consent is the one grant the user
+// signed, and its request row says what became of it. The table and its rows stay.
 model UserConsent {
   id                 String    @id
   requestId          String

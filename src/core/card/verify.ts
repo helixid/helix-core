@@ -25,9 +25,10 @@
  *    status-list checker to read it; with none, it reads as revoked and not
  *    fresh with `configuration_error` (§10.3). The checker's answer is
  *    read strictly: only a literal `revoked: false` passes. The checker is
- *    told the card's DID (`entity`), which keeps the list URL only when its
- *    configuration binds the URL to no one else (§10.3): a Helix card's list
- *    is Helix's, bound by `statusListIssuers`.
+ *    told who keeps the list (`entity`) when no configuration binds its URL
+ *    to someone else (§10.3): the `controller` the card's DID document
+ *    names, which issues the agent's identity credential (its account's
+ *    DID; read through `resolveDid`), else the card's own DID.
  * 5. `ok` = accountability ok and attestations ok and not revoked.
  * 6. Level: a revoked card collapses to L1; otherwise L2 when every declared
  *    capability is attested and verified, lifted to L3 by a live proof of
@@ -38,6 +39,7 @@
 import { validateDelegationChain, type DelegationChainContext, type DelegationHop } from './chain.js';
 import { capabilityName, type ConformanceLevel } from '../credentials/card-level.js';
 import type { TrustedIssuers } from '../credentials/types.js';
+import type { DidResolver } from '../credentials/data-integrity.js';
 import type { BitstringStatusListEntry, Capability, CardAttestation, EntityCard } from './schema.js';
 
 export interface CapabilityCheckResult {
@@ -72,9 +74,10 @@ export interface RevocationVerdict {
 
 /**
  * Reads one Bitstring Status List entry, live or cached; e.g. `createStatusListChecker`.
- * `entity` is the card's `id`: the keeper of a list URL no configuration binds
- * (SPEC-ENTITY-CARD §10.3). It is not the list's required signer when the
- * checker's configuration binds the URL to the backing credential's issuer.
+ * `entity` is the keeper of a list URL no configuration binds
+ * (SPEC-ENTITY-CARD §10.3): the controller the card's DID document names, or
+ * the card's `id`. It is not the list's required signer when the checker's
+ * configuration binds the URL to someone else.
  */
 export type StatusListChecker = (entry: BitstringStatusListEntry, ctx: { entity: string }) => Promise<RevocationVerdict>;
 
@@ -83,6 +86,12 @@ export interface VerifyEntityCardDeps {
   accountabilityVerifier?: AccountabilityVerifier | undefined;
   attestationVerifier?: AttestationVerifier | undefined;
   statusListChecker?: StatusListChecker | undefined;
+  /**
+   * Resolves the card's DID document, for the top-level `controller` that
+   * keeps the list behind the card (the account that issued the agent's
+   * identity credential). Without it the card's own DID keeps the list.
+   */
+  resolveDid?: DidResolver | undefined;
   /** `'*'` (stories: allow all until phase 4) or an allowlist. Default `'*'`. */
   trustedIssuers?: TrustedIssuers | undefined;
   /** The DID a live per-request proof verified, when one accompanied the request (§11.1 step 2). */
@@ -137,6 +146,24 @@ function deriveLevel(capabilities: Capability[] | undefined, verified: Set<strin
   const allAttested = declared.length > 0 && declared.every((name) => verified.has(name));
   if (!allAttested) return 'L1';
   return proofFloor && fresh ? 'L3' : 'L2';
+}
+
+/**
+ * Who keeps the list behind a card: the top-level `controller` of the
+ * card's DID document (one DID, or each of several), and the card's own DID
+ * when the document names none or cannot be read. The same rule as the
+ * SDK's `kyaos.verifier.cardListIssuers`.
+ */
+export async function cardListKeepers(cardDid: string, resolveDid: DidResolver | undefined): Promise<string[]> {
+  if (typeof resolveDid !== 'function') return [cardDid];
+  let controller: unknown;
+  try {
+    controller = ((await resolveDid(cardDid)) as { controller?: unknown } | null | undefined)?.controller;
+  } catch {
+    return [cardDid];
+  }
+  const named = (Array.isArray(controller) ? controller : [controller]).filter((did): did is string => typeof did === 'string' && did.startsWith('did:'));
+  return named.length > 0 ? [...new Set(named)] : [cardDid];
 }
 
 export async function verifyEntityCard(card: EntityCard, deps: VerifyEntityCardDeps = {}): Promise<VerifyEntityCardResult> {
@@ -207,7 +234,12 @@ export async function verifyEntityCard(card: EntityCard, deps: VerifyEntityCardD
       revocation = { checked: false, revoked: true, fresh: false, code: 'configuration_error', reason: 'card declares revocation and no status-list checker was supplied' };
     } else {
       try {
-        const verdict = await deps.statusListChecker(card.revocation, { entity: card.id });
+        // One controller is the rule; a document naming several is read for each until one of them signed the list.
+        let verdict: RevocationVerdict = { revoked: true, fresh: false, code: 'status_unavailable' };
+        for (const entity of await cardListKeepers(card.id, deps.resolveDid)) {
+          verdict = await deps.statusListChecker(card.revocation, { entity });
+          if (verdict.revoked === false || verdict.code !== 'status_list_mismatch') break;
+        }
         const revoked = verdict.revoked !== false;
         revocation = {
           checked: true,

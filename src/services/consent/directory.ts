@@ -40,10 +40,25 @@ export function consentServiceDirectory(sources: ServiceDirectorySources): (serv
 }
 
 /**
+ * `agentNameOf` for ConsentService: the name this deployment recorded for the
+ * agent (the custody record's, as its card shows it), so the consent page
+ * names the agent instead of showing its DID when the service sends no
+ * display name. Undefined for an agent with none.
+ */
+export function consentAgentName(
+  names: { cardDetails(did: string): Promise<{ name?: string | undefined } | undefined> },
+): (agentDid: string) => Promise<string | undefined> {
+  return async (agentDid) => {
+    const name = (await names.cardDetails(agentDid))?.name;
+    return typeof name === 'string' && name !== '' ? name : undefined;
+  };
+}
+
+/**
  * `agentScopesOf` for ConsentService over `getAgentScopes` (story F-1: the
  * agent's active capability attestations): undefined for an agent this
- * deployment did not onboard (the verifier still intersects), none for one
- * whose identity is no longer active.
+ * deployment did not onboard (the verifier still intersects); none for a
+ * revoked agent, whose attestations are revoked.
  */
 export function consentAgentScopes(
   scopes: { getAgentScopes(agentDid: string): Promise<{ scopes: string[] }> },
@@ -53,7 +68,6 @@ export function consentAgentScopes(
       return (await scopes.getAgentScopes(agentDid)).scopes;
     } catch (error) {
       if (error instanceof HelixError && error.code === 'DELEGATEE_NOT_AN_AGENT') return undefined;
-      if (error instanceof HelixError && error.code === 'AGENT_ACTIVE_CREDENTIAL_NOT_FOUND') return [];
       throw error;
     }
   };

@@ -35,6 +35,9 @@
  *                                        a key-revocation request an ancestor
  *                                        issuer of the subject's delegations signed
  *   POST /agents/:did/keys/recover       lost-key recovery: 501 until story L3-H
+ *   POST /agents/:did/revoke             revoke an agent: its capability
+ *                                        attestations, the links it issued (with
+ *                                        every link below them), and its DID
  *   GET  /custody/defaults               the caller's resolved default choice
  *   GET  /conformance/report             claim set and `custody: helix` exclusions
  *
@@ -70,6 +73,7 @@ export type CustodyAction =
   | { action: 'createAgent' }
   | { action: 'createOwner' }
   | { action: 'read' | 'sign' | 'changeCustody' | 'activate' | 'finalize' | 'rotateKey' | 'revokeKey'; subjectType: CustodySubjectType; did: string }
+  | { action: 'revokeAgent'; subjectType: 'agent'; did: string }
   | { action: 'defaults' }
   | { action: 'report' };
 
@@ -84,9 +88,10 @@ export interface CustodyRouteOptions {
   actorOf?: ((request: FastifyRequest) => string) | undefined;
   /**
    * The DID of the account the caller acts for. An agent it creates names it
-   * as owner (its identity credential's and card's `responsibleParty`), and a
-   * different `ownerDid` in the body is refused. None in a build without
-   * accounts: the body's `ownerDid`, else the Helix issuer.
+   * as owner (the controller in its DID document, the issuer of its
+   * capability attestations), and a different `ownerDid` in the body is
+   * refused. None in a build without accounts: the body's `ownerDid`, else
+   * the Helix issuer.
    */
   ownerDidOf?: ((request: FastifyRequest) => Promise<string | undefined> | string | undefined) | undefined;
   /** Called after a subject is created, e.g. to link it to the caller's account. */
@@ -110,7 +115,7 @@ export interface CustodyRouteOptions {
   implementation?: ConformanceImplementation | undefined;
   /**
    * POST /agents with an `enrollmentToken` in the body is story F-1's token
-   * onboarding (identity credential and attestations): handed to this handler
+   * onboarding (the agent's capability attestations): handed to this handler
    * unchanged, without the custody authorization. Without it, such a body is
    * a custody create like any other.
    */
@@ -328,6 +333,17 @@ const custodyRoutes: FastifyPluginAsync<CustodyRouteOptions> = async (fastify, o
   fastify.post<{ Params: { did: string } }>('/agents/:did/keys/recover', async (request, reply) => {
     try {
       return await service.recoverAgentKey(request.params.did);
+    } catch (error) {
+      return send(reply, request, error);
+    }
+  });
+
+  // Revoking an agent (Harish, 2026-11-30): its attestations and the links it issued, then its DID is deactivated.
+  fastify.post<{ Params: { did: string } }>('/agents/:did/revoke', async (request, reply) => {
+    try {
+      const did = request.params.did;
+      await authorize(request, { action: 'revokeAgent', subjectType: 'agent', did });
+      return reply.code(200).send(await service.revokeAgent(did, await context(request)));
     } catch (error) {
       return send(reply, request, error);
     }

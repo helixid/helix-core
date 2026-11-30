@@ -184,7 +184,7 @@ export const CAPABILITY_ATTESTATION_SCHEMA: JsonSchema = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://helixid.io/schemas/kya-os/capability-attestation/v1",
   "title": "KYA-OS Capability Attestation Credential",
-  "description": "KYA-OS story F-1 / C-B: one CapabilityAttestationCredential per capability (scope). credentialSubject.id is the agent DID (the card id), capability is the name a card's capabilities entry carries, validUntil bounds it, and a Bitstring status entry revokes it. Signed by the owner through the SDK or by the Helix issuer.",
+  "description": "KYA-OS story F-1 / C-B: one CapabilityAttestationCredential per capability (scope). credentialSubject.id is the agent DID (the card id), capability is the name a card's capabilities entry carries, validUntil bounds it, and a Bitstring status entry revokes it. Signed by the agent's account. maxDelegationDepth (optional) is the agent's delegation depth limit: how many links may sit below the agent in a chain; a service takes the smallest among the agent's base visas (Harish, 2026-11-30).",
   "type": "object",
   "required": [
     "@context",
@@ -257,6 +257,16 @@ export const CAPABILITY_ATTESTATION_SCHEMA: JsonSchema = {
         "capability": {
           "type": "string",
           "minLength": 1
+        },
+        "maxDelegationDepth": {
+          "enum": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ]
         }
       },
       "additionalProperties": false
@@ -348,7 +358,7 @@ export const DELEGATION_HOP_SCHEMA: JsonSchema = {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://helixid.io/schemas/kya-os/delegation-hop/v1",
   "title": "KYA-OS Delegation Credential (one hop), Helix profile",
-  "description": "KYA-OS SPEC.md section 6.10: a W3C VC 2.0 whose credentialSubject IS an attenuated ZCAP-LD capability, one credential per delegation hop, revoked through a Bitstring Status List entry and signed with a DataIntegrityProof eddsa-jcs-2022. This profile of schemas/card-delegation-credential.json (suite 1.10.0) closes the credentialSubject: a member it does not name is refused, the Core L3.5a rule against claim-contaminated subjects, and requires validUntil on every hop.",
+  "description": "KYA-OS SPEC.md section 6.10: a W3C VC 2.0 whose credentialSubject IS an attenuated ZCAP-LD capability, one credential per delegation hop, revoked through a Bitstring Status List entry and signed with a DataIntegrityProof eddsa-jcs-2022. This profile of schemas/card-delegation-credential.json (suite 1.10.0) closes the credentialSubject: a member it does not name is refused, the Core L3.5a rule against claim-contaminated subjects, and requires validUntil on every hop. Two members Helix adds to every link it issues are named: onBehalfOf (the DID that issued the first link of the chain: the user who consented, or the agent that started a hand-off) and issuerType (user or agent: what this link's issuer is).",
   "type": "object",
   "required": [
     "@context",
@@ -485,6 +495,16 @@ export const DELEGATION_HOP_SCHEMA: JsonSchema = {
           "items": {
             "$ref": "#/$defs/Caveat"
           }
+        },
+        "onBehalfOf": {
+          "type": "string",
+          "pattern": "^did:.+$"
+        },
+        "issuerType": {
+          "enum": [
+            "user",
+            "agent"
+          ]
         }
       },
       "additionalProperties": false

@@ -28,11 +28,13 @@
  * only when the issuer its proof verified for is the one keeper of the URL
  * the entry names, decided before the list is read and never from the list:
  * the issuer `statusListIssuers` binds that exact URL, or its `https:`
- * origin, to; otherwise the Entity, the card's `id`. A Helix card's entry
- * points at the agent's identity VC, which Helix issues and lists, so a
- * verifier binds Helix's issuer DID to Helix's list URLs; without that
- * binding a Helix-signed list is not the Entity's and the card reads as
- * revoked (`status_list_mismatch`, fail closed). Every list must state the
+ * origin, to; otherwise the `entity` the caller names. A card's entry
+ * points at the agent's identity credential, which the agent's controller
+ * issues and lists (its account's DID; the Helix issuer where there are no
+ * accounts), so `verifyEntityCard` names the controller of the card's DID
+ * document as the entity, and the card's own `id` when the document names
+ * none. A list signed by anyone else is not the keeper's and the card reads
+ * as revoked (`status_list_mismatch`, fail closed). Every list must state the
  * entry's URL, byte for byte, as its `id` (Helix's list schema requires an
  * `id`, so the §10.3 allowance for an unbound Entity's id-less list is not
  * taken: such a list is refused as malformed). The bindings are
@@ -61,7 +63,8 @@ export interface StatusListCheckerOptions {
   /**
    * Issuer DID to the exact list URLs and `https:` origins it keeps
    * (SPEC-ENTITY-CARD §10.3), e.g. `{ [helixIssuerDid]: ['https://api.helix.example'] }`.
-   * A URL bound to no issuer is kept by the card's own DID. A malformed
+   * A URL bound to no issuer is kept by the entity the caller names (the
+   * controller of the card's DID document, else the card's own DID). A malformed
    * binding (one URL bound to two issuers, an origin ending in `/`, a host
    * not in lower case) throws a `TypeError` when the checker is created.
    */

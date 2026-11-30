@@ -35,7 +35,7 @@ describe('Onboarding Live Integration', () => {
     // work equally well and need no Hedera network at all, so this only
     // pins the shape, not a specific method.
     expect(agent.did).toMatch(/^did:(hedera:testnet:[a-zA-Z0-9._-]+|key:z\w+|web:[\w.:%-]+)$/);
-    // F-1: the onboarding VC is the agent's identity credential, id urn:uuid:<v4>.
+    // F-1: the onboarding answer names the agent's first capability attestation, id urn:uuid:<v4>; there is no identity credential.
     expect(agent.vcId).toMatch(/^urn:uuid:/);
 
     const didRes = await supertest(api.baseUrl).get(`/v1/dids/${encodeURIComponent(agent.did)}`);
@@ -47,28 +47,25 @@ describe('Onboarding Live Integration', () => {
     // Prisma/Postgres query, so this passes under any configured storage
     // adapter (sqlite in this sandbox, Postgres elsewhere).
     const vcRecord = await client.getVC(agent.vcId);
-    const identity = vcRecord.vc as Record<string, unknown>;
-    expect(identity['issuer']).toBe(api.issuerDid);
+    const attestation = vcRecord.vc as Record<string, unknown>;
+    expect(attestation['issuer']).toBe(api.issuerDid);
     expect(vcRecord.status).toBe('active');
-    expect(identity['type']).toEqual(expect.arrayContaining(['VerifiableCredential', 'AgentIdentityCredential']));
-    expect(identity['credentialSubject']).toMatchObject({
-      id: agent.did,
-      name: 'Live Onboarding Agent',
-      responsibleParty: api.issuerDid,
-    });
-    expect((identity['proof'] as { type: string; cryptosuite: string; verificationMethod: string })).toMatchObject({
+    expect(attestation['type']).toEqual(expect.arrayContaining(['VerifiableCredential', 'CapabilityAttestationCredential']));
+    expect(attestation['credentialSubject']).toEqual({ id: agent.did, capability: 'read:orders', maxDelegationDepth: 0 });
+    expect((attestation['proof'] as { type: string; cryptosuite: string; verificationMethod: string })).toMatchObject({
       type: 'DataIntegrityProof',
       cryptosuite: 'eddsa-jcs-2022',
       // A did:key issuer signs as its W3C method id (defaultKidFragment).
       verificationMethod: `${api.issuerDid}#${defaultKidFragment(String(api.issuerDid))}`,
     });
 
-    // One capability attestation per requested scope, kept by Helix next to the identity.
+    // One capability attestation per requested scope, kept by Helix.
     const credentialsRes = await supertest(api.baseUrl)
       .get(`/v1/agents/${encodeURIComponent(agent.did)}/credentials`)
       .set('x-admin-api-key', api.adminApiKey);
     expect(credentialsRes.statusCode).toBe(200);
-    expect(credentialsRes.body.identity.vcId).toBe(agent.vcId);
+    expect(credentialsRes.body).not.toHaveProperty('identity');
+    expect(credentialsRes.body.attestations[0].vcId).toBe(agent.vcId);
     const attested = (credentialsRes.body.attestations as Array<{ status: string; credential: { credentialSubject: { capability: string } } }>)
       .map((entry) => [entry.credential.credentialSubject.capability, entry.status])
       .sort();
@@ -89,7 +86,7 @@ describe('Onboarding Live Integration', () => {
       'credential.required',   // enrollment token generated, onboarding challenge issued
       'credential.verified',   // token consumed, challenge verified, agent onboarded
       'configuration.changed', // DID created
-      'delegation.issued',     // identity credential and capability attestations issued
+      'delegation.issued',     // capability attestations issued
     ]));
   }, LIVE_HEDERA_TIMEOUT_MS);
 });

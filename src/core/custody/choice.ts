@@ -23,9 +23,11 @@
  *
  * The account preference (`custody.defaultKeyCustody`,
  * `custody.defaultDidHosting`) lives where accounts exist (the enterprise
- * build); an agent, service or owner may override it at creation. A build
- * without accounts has no account default and falls back to the conformant
- * default, self-custody on Helix hosting.
+ * build); an agent, service or owner may override it at creation. With no
+ * account preference the built-in default applies: a Helix-held key on
+ * Helix hosting (Harish, 2026-11-28). Holding your own key and hosting your
+ * own DID stay a choice. A build that cannot hold keys (helixid) states its
+ * own default, self-custody on Helix hosting.
  *
  * KYA-OS SPEC §4.5: an implementation that holds agent keys is
  * non-conformant, so a `helix` key custody subject is labelled
@@ -68,8 +70,19 @@ export interface ResolvedCustodyChoice extends CustodyChoice {
   source: { keyCustody: CustodyChoiceSource; didHosting: CustodyChoiceSource };
 }
 
-/** The conformant default when there is no account preference: keys with the owner, DID served by Helix. */
+/**
+ * The default when there is no account preference: the key held by Helix,
+ * the DID served by Helix (Harish, 2026-11-28; it was the owner's own key).
+ * A subject with a Helix-held key is still labelled `custody: helix` and
+ * kept out of conformance claims.
+ */
 export const BUILT_IN_CUSTODY_DEFAULTS: Readonly<CustodyDefaults> = Object.freeze({
+  defaultKeyCustody: 'helix',
+  defaultDidHosting: 'helix',
+});
+
+/** The conformant choice, and the default of a build that holds no keys: the owner's own key, the DID served by Helix. */
+export const SELF_CUSTODY_DEFAULTS: Readonly<CustodyDefaults> = Object.freeze({
   defaultKeyCustody: 'self',
   defaultDidHosting: 'helix',
 });

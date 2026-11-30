@@ -16,11 +16,7 @@ import type {
   ConsentRequestRow,
   ConsentRequestStatus,
   NewConsentRequest,
-  NewUserConsent,
   NewUserKey,
-  UserConsentFilter,
-  UserConsentPatch,
-  UserConsentRow,
   UserKeyRow,
 } from '../consent.repository.js';
 
@@ -29,26 +25,13 @@ export interface ConsentStorageDriver {
   findRequest(id: string): Promise<ConsentRequestRow | null>;
   transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null>;
   hasRequestForAgent(agentDid: string): Promise<boolean>;
+  expireRequests(now: Date): Promise<number>;
   createUserKey(row: NewUserKey): Promise<UserKeyRow>;
   findUserKey(did: string): Promise<UserKeyRow | null>;
   findLiveUserKey(serviceDid: string, serviceUserRef: string): Promise<UserKeyRow | null>;
   listLiveUserKeys(): Promise<UserKeyRow[]>;
   markUserKeyShredded(did: string, at: Date): Promise<boolean>;
-  createConsent(row: NewUserConsent): Promise<UserConsentRow>;
-  findConsent(id: string): Promise<UserConsentRow | null>;
-  updateConsent(id: string, patch: UserConsentPatch): Promise<UserConsentRow>;
-  listConsents(filter: UserConsentFilter): Promise<UserConsentRow[]>;
 }
-
-function notFound(what: string): Error {
-  return new Error(`${what} not found`);
-}
-
-const matches = (row: UserConsentRow, filter: UserConsentFilter): boolean =>
-  (filter.userDid === undefined || row.userDid === filter.userDid) &&
-  (filter.serviceDid === undefined || row.serviceDid === filter.serviceDid) &&
-  (filter.serviceUserRef === undefined || row.serviceUserRef === filter.serviceUserRef) &&
-  (filter.agentDid === undefined || row.agentDid === filter.agentDid);
 
 const byCreated = <T extends { createdAt: Date }>(a: T, b: T): number => a.createdAt.getTime() - b.createdAt.getTime();
 
@@ -57,7 +40,6 @@ const byCreated = <T extends { createdAt: Date }>(a: T, b: T): number => a.creat
 export class InMemoryConsentStorageDriver implements ConsentStorageDriver {
   private readonly requests = new Map<string, ConsentRequestRow>();
   private readonly keys = new Map<string, UserKeyRow>();
-  private readonly consents = new Map<string, UserConsentRow>();
   private tick = 0;
 
   /** Distinct creation times, so "oldest first" is the insertion order within one millisecond too. */
@@ -90,6 +72,12 @@ export class InMemoryConsentStorageDriver implements ConsentStorageDriver {
     return [...this.requests.values()].some((row) => row.agentDid === agentDid);
   }
 
+  async expireRequests(now: Date): Promise<number> {
+    const late = [...this.requests.values()].filter((row) => row.status === 'pending' && row.expiresAt.getTime() <= now.getTime());
+    for (const row of late) this.requests.set(row.id, { ...row, status: 'expired', pageTokenHash: null });
+    return late.length;
+  }
+
   async createUserKey(row: NewUserKey): Promise<UserKeyRow> {
     if (this.keys.has(row.did)) throw new Error(`user key already exists: ${row.did}`);
     const stored: UserKeyRow = { ...row, createdAt: this.now(), shreddedAt: null };
@@ -120,30 +108,6 @@ export class InMemoryConsentStorageDriver implements ConsentStorageDriver {
     this.keys.set(did, { ...row, shreddedAt: at });
     return true;
   }
-
-  async createConsent(row: NewUserConsent): Promise<UserConsentRow> {
-    if (this.consents.has(row.id)) throw new Error(`consent already exists: ${row.id}`);
-    const stored: UserConsentRow = structuredClone({ ...row, createdAt: this.now(), withdrawnAt: null });
-    this.consents.set(row.id, stored);
-    return structuredClone(stored);
-  }
-
-  async findConsent(id: string): Promise<UserConsentRow | null> {
-    const row = this.consents.get(id);
-    return row ? structuredClone(row) : null;
-  }
-
-  async updateConsent(id: string, patch: UserConsentPatch): Promise<UserConsentRow> {
-    const row = this.consents.get(id);
-    if (!row) throw notFound(`consent ${id}`);
-    const next = { ...row, ...structuredClone(patch) };
-    this.consents.set(id, next);
-    return structuredClone(next);
-  }
-
-  async listConsents(filter: UserConsentFilter): Promise<UserConsentRow[]> {
-    return [...this.consents.values()].filter((row) => matches(row, filter)).sort(byCreated).map((row) => structuredClone(row));
-  }
 }
 
 // ---------------------------------------------------------------- prisma
@@ -160,10 +124,7 @@ interface Delegate {
 interface ConsentPrisma {
   consentRequest: Delegate;
   userKey: Delegate;
-  userConsent: Delegate;
 }
-
-const asArray = <T>(value: unknown): T[] => (Array.isArray(value) ? (value as T[]) : []);
 
 function requestFromPrisma(value: unknown): ConsentRequestRow | null {
   if (!value) return null;
@@ -171,16 +132,6 @@ function requestFromPrisma(value: unknown): ConsentRequestRow | null {
   return {
     ...(row as unknown as ConsentRequestRow),
     display: (row['display'] ?? null) as ConsentRequestRow['display'],
-  };
-}
-
-function consentFromPrisma(value: unknown): UserConsentRow | null {
-  if (!value) return null;
-  const row = value as UserConsentRow & { allowedAction: unknown; caveats: unknown };
-  return {
-    ...row,
-    allowedAction: asArray<string>(row.allowedAction),
-    caveats: Array.isArray(row.caveats) ? (row.caveats as Array<Record<string, unknown>>) : null,
   };
 }
 
@@ -213,6 +164,10 @@ export class PrismaConsentStorageDriver implements ConsentStorageDriver {
     return (await this.db.consentRequest.findFirst({ where: { agentDid }, select: { id: true } })) !== null;
   }
 
+  async expireRequests(now: Date): Promise<number> {
+    return (await this.db.consentRequest.updateMany({ where: { status: 'pending', expiresAt: { lte: now } }, data: { status: 'expired', pageTokenHash: null } })).count;
+  }
+
   async createUserKey(row: NewUserKey): Promise<UserKeyRow> {
     return keyFromPrisma(await this.db.userKey.create({ data: row }))!;
   }
@@ -235,24 +190,6 @@ export class PrismaConsentStorageDriver implements ConsentStorageDriver {
   async markUserKeyShredded(did: string, at: Date): Promise<boolean> {
     const { count } = await this.db.userKey.updateMany({ where: { did, shreddedAt: null }, data: { shreddedAt: at } });
     return count === 1;
-  }
-
-  async createConsent(row: NewUserConsent): Promise<UserConsentRow> {
-    return consentFromPrisma(await this.db.userConsent.create({ data: { ...row, caveats: jsonOrUndefined(row.caveats) } }))!;
-  }
-
-  async findConsent(id: string): Promise<UserConsentRow | null> {
-    return consentFromPrisma(await this.db.userConsent.findUnique({ where: { id } }));
-  }
-
-  async updateConsent(id: string, patch: UserConsentPatch): Promise<UserConsentRow> {
-    return consentFromPrisma(await this.db.userConsent.update({ where: { id }, data: patch }))!;
-  }
-
-  async listConsents(filter: UserConsentFilter): Promise<UserConsentRow[]> {
-    const where = Object.fromEntries(Object.entries(filter).filter(([, value]) => value !== undefined));
-    const rows = await this.db.userConsent.findMany({ where, orderBy: { createdAt: 'asc' } });
-    return rows.map((row) => consentFromPrisma(row)!);
   }
 }
 
@@ -287,6 +224,7 @@ CREATE TABLE IF NOT EXISTS user_keys (
   shredded_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_user_keys_pair ON user_keys(service_did, service_user_ref);
+-- Consents approved by earlier versions; kept, and nothing new is written to it.
 CREATE TABLE IF NOT EXISTS user_consents (
   id TEXT PRIMARY KEY,
   request_id TEXT NOT NULL,
@@ -349,46 +287,11 @@ function keyFromSqlite(row: SqliteRow | undefined): UserKeyRow | null {
   };
 }
 
-function consentFromSqlite(row: SqliteRow | undefined): UserConsentRow | null {
-  if (!row) return null;
-  return {
-    id: row['id'] as string,
-    requestId: row['request_id'] as string,
-    userDid: row['user_did'] as string,
-    serviceDid: row['service_did'] as string,
-    serviceUserRef: row['service_user_ref'] as string,
-    agentDid: row['agent_did'] as string,
-    invocationTarget: row['invocation_target'] as string,
-    allowedAction: json<string[]>(row['allowed_action']) ?? [],
-    caveats: json(row['caveats']),
-    windowUntil: date(row['window_until'])!,
-    hopLifetimeSeconds: int(row['hop_lifetime_seconds']),
-    consentType: row['consent_type'] as UserConsentRow['consentType'],
-    createdAt: date(row['created_at'])!,
-    withdrawnAt: date(row['withdrawn_at']),
-    latestHopId: row['latest_hop_id'] as string,
-    lastHopUntil: date(row['last_hop_until'])!,
-  };
-}
-
 const REQUEST_COLUMNS: Record<keyof ConsentRequestPatch, string> = {
   status: 'status',
   pageTokenHash: 'page_token_hash',
   decidedAt: 'decided_at',
   consentId: 'consent_id',
-};
-
-const CONSENT_COLUMNS: Record<keyof UserConsentPatch, string> = {
-  withdrawnAt: 'withdrawn_at',
-  latestHopId: 'latest_hop_id',
-  lastHopUntil: 'last_hop_until',
-};
-
-const FILTER_COLUMNS: Record<keyof UserConsentFilter, string> = {
-  userDid: 'user_did',
-  serviceDid: 'service_did',
-  serviceUserRef: 'service_user_ref',
-  agentDid: 'agent_did',
 };
 
 const sets = (patch: Record<string, unknown>, columns: Record<string, string>): string =>
@@ -437,6 +340,12 @@ export class SqliteConsentStorageDriver implements ConsentStorageDriver {
     return this.sqlite.query(`SELECT 1 FROM consent_requests WHERE agent_did = ${sqliteLiteral(agentDid)} LIMIT 1`).length > 0;
   }
 
+  async expireRequests(now: Date): Promise<number> {
+    return this.sqlite.run(
+      `UPDATE consent_requests SET status = 'expired', page_token_hash = NULL WHERE status = 'pending' AND expires_at <= ${sqliteLiteral(now)}`,
+    ).changes;
+  }
+
   async createUserKey(row: NewUserKey): Promise<UserKeyRow> {
     this.sqlite.execute(`
       INSERT INTO user_keys (did, kid, service_did, service_user_ref, created_at, shredded_at)
@@ -470,42 +379,6 @@ export class SqliteConsentStorageDriver implements ConsentStorageDriver {
       `UPDATE user_keys SET shredded_at = ${sqliteLiteral(at)} WHERE did = ${sqliteLiteral(did)} AND shredded_at IS NULL`,
     );
     return changes === 1;
-  }
-
-  async createConsent(row: NewUserConsent): Promise<UserConsentRow> {
-    this.sqlite.execute(`
-      INSERT INTO user_consents (id, request_id, user_did, service_did, service_user_ref, agent_did, invocation_target, allowed_action,
-        caveats, window_until, hop_lifetime_seconds, consent_type, created_at, withdrawn_at, latest_hop_id, last_hop_until)
-      VALUES (${sqliteLiteral(row.id)}, ${sqliteLiteral(row.requestId)}, ${sqliteLiteral(row.userDid)}, ${sqliteLiteral(row.serviceDid)},
-        ${sqliteLiteral(row.serviceUserRef)}, ${sqliteLiteral(row.agentDid)}, ${sqliteLiteral(row.invocationTarget)},
-        ${sqliteLiteral(JSON.stringify(row.allowedAction))}, ${sqliteLiteral(row.caveats === null ? null : JSON.stringify(row.caveats))},
-        ${sqliteLiteral(row.windowUntil)}, ${sqliteLiteral(row.hopLifetimeSeconds)}, ${sqliteLiteral(row.consentType)},
-        ${sqliteLiteral(sqliteCreatedAt())}, NULL, ${sqliteLiteral(row.latestHopId)}, ${sqliteLiteral(row.lastHopUntil)})
-    `);
-    return (await this.findConsent(row.id))!;
-  }
-
-  async findConsent(id: string): Promise<UserConsentRow | null> {
-    return consentFromSqlite(this.sqlite.query<SqliteRow>(`SELECT * FROM user_consents WHERE id = ${sqliteLiteral(id)} LIMIT 1`)[0]);
-  }
-
-  async updateConsent(id: string, patch: UserConsentPatch): Promise<UserConsentRow> {
-    const assignments = sets(patch, CONSENT_COLUMNS);
-    if (assignments !== '') {
-      const { changes } = this.sqlite.run(`UPDATE user_consents SET ${assignments} WHERE id = ${sqliteLiteral(id)}`);
-      if (changes === 0) throw notFound(`consent ${id}`);
-    }
-    const row = await this.findConsent(id);
-    if (!row) throw notFound(`consent ${id}`);
-    return row;
-  }
-
-  async listConsents(filter: UserConsentFilter): Promise<UserConsentRow[]> {
-    const where = Object.entries(filter)
-      .filter(([, value]) => value !== undefined)
-      .map(([field, value]) => `${FILTER_COLUMNS[field as keyof UserConsentFilter]} = ${sqliteLiteral(value)}`);
-    const clause = where.length === 0 ? '' : `WHERE ${where.join(' AND ')}`;
-    return this.sqlite.query<SqliteRow>(`SELECT * FROM user_consents ${clause} ORDER BY created_at ASC`).map((row) => consentFromSqlite(row)!);
   }
 }
 

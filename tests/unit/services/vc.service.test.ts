@@ -158,7 +158,7 @@ describe('VCService Branch Coverage', () => {
       for (const subjectType of ['agent', 'service', undefined]) {
         await expect(
           service.issueVC({ subjectDid: 'did:1', subjectType, agentName: 'A', privilegeScopes: ['read'] } as never, 'req-1'),
-        ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR, httpStatus: 400, message: expect.stringContaining('AgentIdentityCredential') });
+        ).rejects.toMatchObject({ code: ErrorCode.VALIDATION_ERROR, httpStatus: 400, message: expect.stringContaining('agents receive capability attestations') });
       }
       expect(didService.resolveDID).not.toHaveBeenCalled();
       expect(repository.claimNextIndex).not.toHaveBeenCalled();
