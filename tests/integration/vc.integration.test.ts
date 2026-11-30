@@ -138,7 +138,7 @@ describe('VC API Integration', () => {
       expect(body.vc.credentialSubject).toMatchObject({ id: didId, userId: 'test-user' });
     });
 
-    it('refuses an agent VC: agents are issued an identity credential and attestations at onboarding', async () => {
+    it('refuses an agent VC: agents are issued capability attestations at onboarding', async () => {
       const response = await app.inject({
         method: 'POST',
         url: '/v1/vcs',
@@ -149,7 +149,7 @@ describe('VC API Integration', () => {
       expect(response.statusCode).toBe(400);
       const { error } = JSON.parse(response.body);
       expect(error.code).toBe(ErrorCode.VALIDATION_ERROR);
-      expect(error.message).toContain('AgentIdentityCredential');
+      expect(error.message).toContain('agents receive capability attestations');
     });
 
     it('requires admin authorization for issuance', async () => {

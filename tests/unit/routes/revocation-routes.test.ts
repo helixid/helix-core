@@ -47,7 +47,7 @@ interface Stack {
   statusLists: StatusListService;
   signals: RevocationSignalPublisher;
   revocations: RevocationService;
-  identityId: string;
+  credentialId: string;
 }
 
 async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFor?: boolean; maxParamLength?: number; signedEntryClaims?: false; storeLink?: (link: unknown, signerDid: string, requestId: string) => Promise<{ id: string; stored: boolean }> } = {}): Promise<Stack> {
@@ -64,16 +64,29 @@ async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFo
   const statusLists = new StatusListService({ publisher, repo, audit, signals });
   const revocations = new RevocationService({ repo, statusLists, resolveDid: resolve, audience: `${API}/v1/revocations` });
   const entry = await statusLists.statusEntryFor(helixDid);
-  const identityId = 'urn:uuid:identity-1';
+  // A link Helix signed under a first link the owner signed: the owner, an ancestor issuer, may revoke it.
+  const rootEntry = await statusLists.statusEntryFor(helixDid);
   await repo.createVc({
-    vcId: identityId,
+    vcId: 'urn:zcap:root-1',
+    subjectDid: helixDid,
+    subjectType: 'agent',
+    statusListIndex: Number(rootEntry.statusListIndex),
+    expiresAt: null,
+    issuerDid: ownerDid,
+    vcType: 'DelegationCredential',
+    vcJson: { type: ['VerifiableCredential', 'DelegationCredential'], issuer: ownerDid, credentialSubject: { invoker: helixDid }, credentialStatus: rootEntry },
+  });
+  const credentialId = 'urn:zcap:link-1';
+  await repo.createVc({
+    vcId: credentialId,
     subjectDid: 'did:key:z6MkAgent',
     subjectType: 'agent',
     statusListIndex: Number(entry.statusListIndex),
     expiresAt: null,
     issuerDid: helixDid,
-    vcType: 'AgentIdentityCredential',
-    vcJson: { type: ['VerifiableCredential', 'AgentIdentityCredential'], issuer: helixDid, credentialSubject: { id: 'did:key:z6MkAgent', responsibleParty: ownerDid }, credentialStatus: entry },
+    vcType: 'DelegationCredential',
+    parentVcId: 'urn:zcap:root-1',
+    vcJson: { type: ['VerifiableCredential', 'DelegationCredential'], issuer: helixDid, credentialSubject: { invoker: 'did:key:z6MkAgent' }, credentialStatus: entry },
   });
   const app = Fastify({ logger: false, ...(options.maxParamLength === undefined ? {} : { routerOptions: { maxParamLength: options.maxParamLength } }) });
   app.setErrorHandler(errorHandler);
@@ -94,7 +107,7 @@ async function stack(options: { listen?: boolean; heartbeatMs?: number; signerFo
   await app.register(eventRoutes, { prefix: '/v1/events', signals, adminApiKey: ADMIN, ...(options.heartbeatMs === undefined ? {} : { heartbeatMs: options.heartbeatMs }) });
   if (options.listen) await app.listen({ port: 0, host: '127.0.0.1' });
   else await app.ready();
-  return { app, repo, statusLists, signals, revocations, identityId };
+  return { app, repo, statusLists, signals, revocations, credentialId };
 }
 
 const apps: FastifyInstance[] = [];
@@ -110,17 +123,17 @@ describe('POST /v1/revocations', () => {
   });
 
   it('accepts a request the revoker signed, with no API key', async () => {
-    const request = await s.revocations.signRequest(s.identityId, ownerSigner);
+    const request = await s.revocations.signRequest(s.credentialId, ownerSigner);
     const res = await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { request } });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ credentialId: s.identityId, revoker: ownerDid, revoked: [s.identityId] });
-    const again = await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { request: await s.revocations.signRequest(s.identityId, ownerSigner) } });
+    expect(res.json()).toEqual({ credentialId: s.credentialId, revoker: ownerDid, revoked: [s.credentialId] });
+    const again = await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { request: await s.revocations.signRequest(s.credentialId, ownerSigner) } });
     expect(again.statusCode).toBe(409);
   });
 
   it('signs for a custodial revoker with the admin API key, and refuses without it', async () => {
-    expect((await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { credentialId: s.identityId, revoker: ownerDid } })).statusCode).toBe(403);
-    const res = await s.app.inject({ method: 'POST', url: '/v1/revocations', headers: { 'x-admin-api-key': ADMIN }, payload: { credentialId: s.identityId, revoker: ownerDid } });
+    expect((await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { credentialId: s.credentialId, revoker: ownerDid } })).statusCode).toBe(403);
+    const res = await s.app.inject({ method: 'POST', url: '/v1/revocations', headers: { 'x-admin-api-key': ADMIN }, payload: { credentialId: s.credentialId, revoker: ownerDid } });
     expect(res.statusCode).toBe(200);
     expect(res.json().revoker).toBe(ownerDid);
   });
@@ -132,7 +145,7 @@ describe('POST /v1/revocations', () => {
     expect((await s.app.inject({ method: 'POST', url: '/v1/revocations', payload: { request: 'x.y.z' } })).json().error.code).toBe(ErrorCode.REVOCATION_REQUEST_INVALID);
     const plain = await stack({ signerFor: false });
     apps.push(plain.app);
-    const res = await plain.app.inject({ method: 'POST', url: '/v1/revocations', headers: { 'x-admin-api-key': ADMIN }, payload: { credentialId: plain.identityId, revoker: ownerDid } });
+    const res = await plain.app.inject({ method: 'POST', url: '/v1/revocations', headers: { 'x-admin-api-key': ADMIN }, payload: { credentialId: plain.credentialId, revoker: ownerDid } });
     expect(res.json().error.message).toMatch(/signs for no revoker/);
   });
 });

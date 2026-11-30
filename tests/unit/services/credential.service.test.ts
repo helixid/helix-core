@@ -13,7 +13,6 @@ import {
   rootHopInput,
   verifyCapabilityAttestation,
   verifyDelegationChainProofs,
-  verifyIdentityCredential,
   type BitstringStatusEntry,
   type BuildDelegationHopInput,
   type DIDDocument,
@@ -131,30 +130,34 @@ describe('CredentialService', () => {
     });
   });
 
-  describe('issueIdentity', () => {
-    it('issues, stores a copy with its status index, audits, and the copy verifies', async () => {
-      const identity = await service.issueIdentity({ agentDid: childDid, name: 'orders-agent', ownerDid }, 'req-1');
-      expect(identity.credentialSubject).toEqual({ id: childDid, name: 'orders-agent', responsibleParty: ownerDid });
-      expect(identity.validUntil).toBeUndefined();
-      expect(identity.credentialStatus).toMatchObject({ statusListIndex: '1', statusListCredential: LIST_URL, id: `${LIST_URL}#1` });
-      const record = await vcRepo.findByVcId(identity.id);
-      expect(record).toMatchObject({ subjectDid: childDid, vcType: 'AgentIdentityCredential', issuerDid: helixDid, statusListIndex: 1, expiresAt: null, scopeKey: null });
+  describe('attestations', () => {
+    it('issues one per capability, Helix-signed by default, two years by default, and the copies carry the scope', async () => {
+      const issued = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders', 'write:orders'] }, 'req-1');
+      expect(issued.map((a) => a.credentialSubject)).toEqual([
+        { id: childDid, capability: 'read:orders', maxDelegationDepth: 0 },
+        { id: childDid, capability: 'write:orders', maxDelegationDepth: 0 },
+      ]);
+      expect(issued.every((a) => a.issuer === helixDid)).toBe(true);
+      expect(Date.parse(issued[0]!.validUntil) - Date.now()).toBeGreaterThan(700 * 24 * 3600 * 1000);
+      expect(issued[0]!.credentialStatus).toMatchObject({ statusListIndex: '1', statusListCredential: LIST_URL, id: `${LIST_URL}#1` });
+      expect(await vcRepo.findByVcId(issued[1]!.id)).toMatchObject({ vcType: 'CapabilityAttestationCredential', issuerDid: helixDid, privilegeScopes: ['write:orders'], scopeKey: 'write:orders', statusListIndex: 2 });
       await audit.flush();
       expect(audit.ofType('delegation.issued')[0]).toMatchObject({
         correlationId: 'req-1',
         action: { category: 'credential', name: 'issued' },
         actor: { kind: 'public_did', did: helixDid },
         resource: { kind: 'public_did', did: childDid },
-        details: { family: 'delegation', phase: 'issued', delegationRef: identity.id },
+        details: { family: 'delegation', phase: 'issued', delegationRef: issued[0]!.id },
       });
-      expect(JSON.stringify(audit.events)).not.toContain('orders-agent');
-      expect((await verifyIdentityCredential(identity, resolve)).ok).toBe(true);
-      const bounded = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid, validUntil: new Date('2027-01-01T00:00:00Z') }, 'req-2');
-      expect(bounded.validUntil).toBe('2027-01-01T00:00:00.000Z');
-      expect((await vcRepo.findByVcId(bounded.id))!.expiresAt).toEqual(new Date('2027-01-01T00:00:00Z'));
+      expect((await verifyCapabilityAttestation(issued[0], resolve, { subjectDid: childDid })).ok).toBe(true);
+      const none = await service.issueAttestations({ agentDid: childDid, capabilities: [], validUntil: null }, 'req');
+      expect(none).toEqual([]);
+      // No validity given (null) is the same two years.
+      const [open] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:catalog'], validUntil: null }, 'req');
+      expect(Date.parse(open!.validUntil) - Date.now()).toBeGreaterThan(700 * 24 * 3600 * 1000);
     });
 
-    it("is issued by the agent's controller when one is named: its signature and its own status list (Harish, 2026-11-28)", async () => {
+    it("is signed by the controller the agent's DID document names: its signature and its own status list (Harish, 2026-11-28)", async () => {
       // An account whose key Helix holds in the KeyStore (the custody routes' owners), attached as custodial keys.
       const accountDid = 'did:web:helix.example:accounts:a0a0a0a0a0a0a0a0';
       const accountKey = '33'.repeat(32);
@@ -168,105 +171,68 @@ describe('CredentialService', () => {
         },
         isActiveAgent: async () => false,
       });
-      const identity = await service.issueIdentity({ agentDid: childDid, name: 'orders-agent', ownerDid: accountDid, issuerDid: accountDid }, 'req-acct');
-      expect(identity.issuer).toBe(accountDid);
-      expect(statusStore.claimStatusListEntry).toHaveBeenLastCalledWith(accountDid);
-      expect(asked).toContainEqual([accountDid, 'owner', { requestId: 'req-acct', purpose: 'identity' }]);
-      expect((await vcRepo.findByVcId(identity.id))!.issuerDid).toBe(accountDid);
-      expect((await verifyIdentityCredential(identity, resolve)).ok).toBe(true);
-      // Its capability attestations follow it: signed by the same DID, on that DID's list, with no issuer named.
+      didService.resolveDID.mockImplementation(async (did: string) => (did === childDid ? { didDocument: { id: childDid, controller: accountDid } } : {}));
       const [followed] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders'] }, 'req-att');
       expect(followed!.issuer).toBe(accountDid);
       expect(statusStore.claimStatusListEntry).toHaveBeenLastCalledWith(accountDid);
       expect(asked).toContainEqual([accountDid, 'owner', { requestId: 'req-att', purpose: 'attestation' }]);
+      expect((await vcRepo.findByVcId(followed!.id))!.issuerDid).toBe(accountDid);
       expect((await verifyCapabilityAttestation(followed, resolve, { subjectDid: childDid })).ok).toBe(true);
-      // Named explicitly, as the custody service does; an issuer whose key Helix does not hold is refused.
-      const [named] = await service.issueAttestations({ agentDid: childDid, capabilities: ['write:orders'], issuerDid: accountDid }, 'req-att2');
+      // Named explicitly, as the custody service does; an issuer whose key Helix does not hold is refused, never signed for.
+      const [named] = await service.issueAttestations({ agentDid: parentDid, capabilities: ['write:orders'], issuerDid: accountDid }, 'req-att2');
       expect(named!.issuer).toBe(accountDid);
       await expect(service.issueAttestations({ agentDid: childDid, capabilities: ['x'], issuerDid: 'did:web:someone.example' }, 'req')).rejects.toMatchObject({ code: ErrorCode.AGENT_KEY_NOT_FOUND });
-      // A renewal keeps the issuer of the credential it renews.
-      const renewed = await service.renewIdentity(identity.id, {}, 'req-renew');
-      expect(renewed!.vc.issuer).toBe(accountDid);
-      // Naming the Helix issuer is the default spelled out; a controller whose key Helix does not hold is refused, never signed for.
-      expect((await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid, issuerDid: helixDid }, 'req')).issuer).toBe(helixDid);
-      await expect(service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid, issuerDid: 'did:web:someone.example' }, 'req')).rejects.toMatchObject({ code: ErrorCode.AGENT_KEY_NOT_FOUND });
+      // Naming the Helix issuer is the default spelled out.
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['x'], issuerDid: helixDid }, 'req'))[0]!.issuer).toBe(helixDid);
+    });
+
+    it('falls back to the Helix issuer for a DID with no controller or none known here, and relays other resolution failures', async () => {
+      didService.resolveDID.mockResolvedValueOnce({ didDocument: { id: childDid, controller: 'not a did' } });
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['a'] }, 'req'))[0]!.issuer).toBe(helixDid);
+      didService.resolveDID.mockResolvedValueOnce({ didDocument: { id: childDid, controller: [ownerDid] } });
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['b'] }, 'req'))[0]!.issuer).toBe(helixDid);
+      // A document of another DID says nothing about this agent.
+      didService.resolveDID.mockResolvedValueOnce({ didDocument: { id: parentDid, controller: ownerDid } });
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['b1'] }, 'req'))[0]!.issuer).toBe(helixDid);
+      didService.resolveDID.mockResolvedValueOnce({});
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['b3'] }, 'req'))[0]!.issuer).toBe(helixDid);
+      // A document that controls itself (the older documents do) names no controller.
+      didService.resolveDID.mockResolvedValueOnce({ didDocument: { id: childDid, controller: childDid } });
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['b2'] }, 'req'))[0]!.issuer).toBe(helixDid);
+      didService.resolveDID.mockRejectedValueOnce(new HelixError(ErrorCode.DID_NOT_FOUND, 'nope', 404));
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['c'] }, 'req'))[0]!.issuer).toBe(helixDid);
+      didService.resolveDID.mockRejectedValueOnce(new Error('database down'));
+      await expect(service.issueAttestations({ agentDid: childDid, capabilities: ['d'] }, 'req')).rejects.toThrow('database down');
+    });
+
+    it("carries the agent's delegation depth limit: the one given, else its custody record's, else 0 (Harish, 2026-11-30)", async () => {
+      const [given] = await service.issueAttestations({ agentDid: childDid, capabilities: ['a'], maxDelegationDepth: 3 }, 'req');
+      expect(given!.credentialSubject.maxDelegationDepth).toBe(3);
+      expect((await verifyCapabilityAttestation(given, resolve, { subjectDid: childDid })).ok).toBe(true);
+      // Custodial keys without a depth lookup: 0, as without custodial keys at all.
+      service.attachCustodialKeys({ signerFor: async () => undefined, isActiveAgent: async () => false });
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['b'] }, 'req'))[0]!.credentialSubject.maxDelegationDepth).toBe(0);
+      service.attachCustodialKeys({
+        signerFor: async () => undefined,
+        isActiveAgent: async () => false,
+        maxDelegationDepthOf: async (did) => (did === childDid ? 2 : undefined),
+      });
+      expect((await service.issueAttestations({ agentDid: childDid, capabilities: ['c'] }, 'req'))[0]!.credentialSubject.maxDelegationDepth).toBe(2);
+      expect((await service.issueAttestations({ agentDid: parentDid, capabilities: ['d'] }, 'req'))[0]!.credentialSubject.maxDelegationDepth).toBe(0);
+      await expect(service.issueAttestations({ agentDid: childDid, capabilities: ['e'], maxDelegationDepth: 6 }, 'req')).rejects.toThrow('maxDelegationDepth must be a whole number from 0 to 5');
     });
 
     it('registers a subject DID this server has not seen, through the core resolver', async () => {
       didService.resolveDID.mockRejectedValueOnce(new HelixError(ErrorCode.DID_NOT_FOUND, 'nope', 404));
-      await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
+      await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders'], signer: ownerSigner }, 'req');
       expect(didService.registerResolvedDID).toHaveBeenCalledWith(childDid, expect.objectContaining({ id: childDid }), 'agent', 'req');
     });
 
     it('refuses a subject DID nobody can resolve, and relays other resolution failures', async () => {
       didService.resolveDID.mockRejectedValueOnce(new HelixError(ErrorCode.DID_NOT_FOUND, 'nope', 404));
-      await expect(service.issueIdentity({ agentDid: 'did:web:unreachable.invalid', name: 'x', ownerDid }, 'req')).rejects.toMatchObject({ code: ErrorCode.VC_SUBJECT_DID_NOT_FOUND });
+      await expect(service.issueAttestations({ agentDid: 'did:web:unreachable.invalid', capabilities: ['x'], signer: ownerSigner }, 'req')).rejects.toMatchObject({ code: ErrorCode.VC_SUBJECT_DID_NOT_FOUND });
       didService.resolveDID.mockRejectedValueOnce(new Error('database down'));
-      await expect(service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req')).rejects.toThrow('database down');
-    });
-  });
-
-  describe('renewIdentity', () => {
-    it('re-issues the same agent, name and responsible party with a fresh id, links the old record and audits', async () => {
-      const first = await service.issueIdentity({ agentDid: childDid, name: 'orders-agent', ownerDid, validUntil: new Date('2027-01-01T00:00:00Z') }, 'req-1');
-      const renewed = await service.renewIdentity(first.id, {}, 'req-2');
-      expect(renewed).not.toBeNull();
-      expect(renewed!.vcId).not.toBe(first.id);
-      expect(renewed!.previousVcId).toBe(first.id);
-      expect(renewed!.vc.credentialSubject).toEqual(first.credentialSubject);
-      // Without an override the renewed credential keeps the previous validity.
-      expect(renewed!.vc.validUntil).toBe('2027-01-01T00:00:00.000Z');
-      expect(renewed!.expiresAt).toBe('2027-01-01T00:00:00.000Z');
-      expect(renewed!.statusListIndex).toBe(Number(renewed!.vc.credentialStatus.statusListIndex));
-      expect((await vcRepo.findByVcId(first.id))!.renewedByVcId).toBe(renewed!.vcId);
-      await audit.flush();
-      expect(audit.ofType('delegation.issued').find((event) => event.action.name === 'renewed')).toMatchObject({
-        resource: { kind: 'public_did', did: childDid },
-        details: { delegationRef: renewed!.vcId, parentRef: first.id },
-      });
-      // The listing now leads with the renewed identity; the old one stays active.
-      expect((await service.listAgentCredentials(childDid)).identity).toMatchObject({ vcId: renewed!.vcId, status: 'active' });
-      expect((await vcRepo.findByVcId(first.id))!.revokedAt).toBeNull();
-      expect(await verifyIdentityCredential(renewed!.vc, resolve, { agentDid: childDid })).toMatchObject({ ok: true });
-    });
-
-    it('honours expiresInSeconds and carries no validity when the previous had none', async () => {
-      const open = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
-      const before = Date.now();
-      const bounded = await service.renewIdentity(open.id, { expiresInSeconds: 3600 }, 'req');
-      const until = new Date(bounded!.vc.validUntil!).getTime();
-      expect(until).toBeGreaterThanOrEqual(before + 3_600_000);
-      expect(until).toBeLessThanOrEqual(Date.now() + 3_600_000);
-      const carried = await service.renewIdentity(open.id, {}, 'req');
-      expect(carried!.vc.validUntil).toBeUndefined();
-      expect(carried!.expiresAt).toBeNull();
-    });
-
-    it('returns null for an unknown id or a credential that is not an identity, and refuses a revoked identity', async () => {
-      expect(await service.renewIdentity('urn:uuid:missing', {}, 'req')).toBeNull();
-      const [attestation] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders'] }, 'req');
-      expect(await service.renewIdentity(attestation!.id, {}, 'req')).toBeNull();
-      const identity = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
-      await vcRepo.revokeVc(identity.id, 'helix-status-list-1', 'list');
-      await expect(service.renewIdentity(identity.id, {}, 'req')).rejects.toMatchObject({ code: ErrorCode.VC_ALREADY_REVOKED, httpStatus: 409 });
-    });
-  });
-
-  describe('attestations', () => {
-    it('issues one per capability, Helix-signed by default, two years by default, and the copies carry the scope', async () => {
-      const issued = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders', 'write:orders'] }, 'req');
-      expect(issued.map((a) => a.credentialSubject)).toEqual([
-        { id: childDid, capability: 'read:orders' },
-        { id: childDid, capability: 'write:orders' },
-      ]);
-      expect(issued.every((a) => a.issuer === helixDid)).toBe(true);
-      expect(Date.parse(issued[0]!.validUntil) - Date.now()).toBeGreaterThan(700 * 24 * 3600 * 1000);
-      expect(await vcRepo.findByVcId(issued[1]!.id)).toMatchObject({ vcType: 'CapabilityAttestationCredential', privilegeScopes: ['write:orders'], scopeKey: 'write:orders', statusListIndex: 2 });
-      const none = await service.issueAttestations({ agentDid: childDid, capabilities: [], validUntil: null }, 'req');
-      expect(none).toEqual([]);
-      // No validity given (null) is the same two years.
-      const [open] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:catalog'], validUntil: null }, 'req');
-      expect(Date.parse(open!.validUntil) - Date.now()).toBeGreaterThan(700 * 24 * 3600 * 1000);
+      await expect(service.issueAttestations({ agentDid: childDid, capabilities: ['x'], signer: ownerSigner }, 'req')).rejects.toThrow('database down');
     });
 
     it('signs with the given signer and honours validUntil', async () => {
@@ -293,14 +259,27 @@ describe('CredentialService', () => {
       await expect(service.registerAttestation(childDid, { ...attestation, issuer: helixDid }, 'req')).rejects.toMatchObject({ message: expect.stringContaining('proof_issuer_mismatch') });
     });
 
+    it("registers an owner-signed attestation for an agent with a recorded limit only when it carries that limit", async () => {
+      service.attachCustodialKeys({ signerFor: async () => undefined, isActiveAgent: async () => false, maxDelegationDepthOf: async (did) => (did === childDid ? 1 : undefined) });
+      const entry = (index: string): BitstringStatusEntry => ({ type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: index, statusListCredential: LIST_URL });
+      const without = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry('10') }, ownerSigner);
+      const other = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry('11'), maxDelegationDepth: 2 }, ownerSigner);
+      const refused = { code: ErrorCode.VALIDATION_ERROR, httpStatus: 400, message: expect.stringContaining('maxDelegationDepth must be 1') };
+      await expect(service.registerAttestation(childDid, without, 'req')).rejects.toMatchObject(refused);
+      await expect(service.registerAttestation(childDid, other, 'req')).rejects.toMatchObject(refused);
+      const matching = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry('12'), maxDelegationDepth: 1 }, ownerSigner);
+      expect((await service.registerAttestation(childDid, matching, 'req')).credentialSubject.maxDelegationDepth).toBe(1);
+      // An agent with no recorded limit takes what the owner signed.
+      const free = await buildCapabilityAttestation({ subjectDid: parentDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry('13') }, ownerSigner);
+      expect(await service.registerAttestation(parentDid, free, 'req')).toEqual(free);
+    });
+
     it('revokes every active attestation of one capability and nothing else', async () => {
-      const identity = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
       const [read, write] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders', 'write:orders'] }, 'req');
       const revoked = await service.revokeAttestation(childDid, 'write:orders', 'req');
       expect(revoked).toEqual([write!.id]);
       expect(statusStore.revokeVC).toHaveBeenCalledWith(write!.id, 'req');
       const copies = await service.listAgentCredentials(childDid);
-      expect(copies.identity).toMatchObject({ vcId: identity.id, status: 'active' });
       const byId = Object.fromEntries(copies.attestations.map((a) => [a.vcId, a]));
       expect(byId[read!.id]).toMatchObject({ status: 'active', revokedAt: null });
       expect(byId[write!.id]).toMatchObject({ status: 'revoked', revokedAt: expect.any(String) });
@@ -308,35 +287,37 @@ describe('CredentialService', () => {
     });
   });
 
-  describe('revokeVC (Cleanup, Harish pick A)', () => {
-    it("revoking an agent's identity revokes its active attestations too; any other credential alone", async () => {
-      const identity = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
+  describe('revocation', () => {
+    it('revokeVC revokes the one credential it names', async () => {
       const [read, write] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders', 'write:orders'] }, 'req');
-      await service.revokeAttestation(childDid, 'write:orders', 'req');
       statusStore.revokeVC.mockClear();
-      const result = await service.revokeVC(identity.id, 'req-revoke');
-      expect(result).toMatchObject({ vcId: identity.id, revoked: true });
-      expect(statusStore.revokeVC.mock.calls).toEqual([
-        [identity.id, 'req-revoke'],
-        [read!.id, 'req-revoke'],
-      ]);
-      const copies = await service.listAgentCredentials(childDid);
-      expect(copies.attestations.every((a) => a.status === 'revoked')).toBe(true);
-
-      // Any other credential is revoked alone.
-      const [other] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders'] }, 'req');
-      statusStore.revokeVC.mockClear();
-      await service.revokeVC(other!.id, 'req-2');
-      expect(statusStore.revokeVC.mock.calls).toEqual([[other!.id, 'req-2']]);
-      expect(write).toBeDefined();
+      expect(await service.revokeVC(read!.id, 'req-1')).toMatchObject({ vcId: read!.id, revoked: true });
+      expect(statusStore.revokeVC.mock.calls).toEqual([[read!.id, 'req-1']]);
+      expect((await vcRepo.findByVcId(write!.id))!.revokedAt).toBeNull();
     });
 
-    it('isRevoked: true once revoked, false before and for a credential this deployment does not hold', async () => {
-      const identity = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
-      expect(await service.isRevoked(identity.id)).toBe(false);
-      await service.revokeVC(identity.id, 'req');
-      expect(await service.isRevoked(identity.id)).toBe(true);
-      expect(await service.isRevoked('urn:uuid:not-here')).toBe(false);
+    it("revokeAgent revokes the agent's active attestations and every link it issued with the links below them, and nothing given to it (Harish, 2026-11-30)", async () => {
+      const grandchildDid = await custodialAgent();
+      const [read, write] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders', 'write:orders'] }, 'req');
+      await service.revokeAttestation(childDid, 'write:orders', 'req');
+      const otherAgent = await service.issueAttestations({ agentDid: parentDid, capabilities: ['read:orders'] }, 'req');
+      // A link given to the agent, a hand-off it signed, a link under that, and a link it added under one it was given.
+      const given = await handOff(starterDid, childDid);
+      const own = await handOff(childDid, parentDid);
+      const below = await service.issueHop(own.id, { invoker: grandchildDid, allowedAction: ['read:orders'] }, 'req');
+      const under = await service.issueHop(given.id, { invoker: grandchildDid, allowedAction: ['read:orders'] }, 'req');
+      const revokedEarlier = await handOff(childDid, grandchildDid);
+      await service.revokeHop(revokedEarlier.id, 'req');
+      statusStore.revokeVC.mockClear();
+
+      const result = await service.revokeAgent(childDid, 'req-agent');
+      expect(result).toEqual({ agentDid: childDid, attestations: [read!.id], links: [own.id, below.hop.id, under.hop.id] });
+      expect(statusStore.revokeVC.mock.calls.every(([, requestId]) => requestId === 'req-agent')).toBe(true);
+      expect((await vcRepo.findByVcId(given.id))!.revokedAt).toBeNull();
+      expect((await vcRepo.findByVcId(otherAgent[0]!.id))!.revokedAt).toBeNull();
+      expect(write).toBeDefined();
+      // Nothing left: a second call revokes nothing.
+      expect(await service.revokeAgent(childDid, 'req-again')).toEqual({ agentDid: childDid, attestations: [], links: [] });
     });
   });
 
@@ -373,8 +354,8 @@ describe('CredentialService', () => {
 
     it('refuses a hop under a missing, foreign or revoked parent, and a parent that names a controller only', async () => {
       await expect(service.issueHop('urn:zcap:missing', { invoker: childDid, allowedAction: [] }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_PARENT_VC_NOT_FOUND });
-      const identity = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
-      await expect(service.issueHop(identity.id, { invoker: childDid, allowedAction: [] }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_PARENT_VC_NOT_FOUND });
+      const [attestation] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders'] }, 'req');
+      await expect(service.issueHop(attestation!.id, { invoker: childDid, allowedAction: [] }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_PARENT_VC_NOT_FOUND });
       const root = await handOff(starterDid, parentDid);
       await service.revokeHop(root.id, 'req');
       await expect(service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_CHAIN_INVALID, message: expect.stringContaining('revoked') });
@@ -388,31 +369,11 @@ describe('CredentialService', () => {
       expect(hop.issuer).toBe(parentDid);
     });
 
-    it('refuses a first link or a child hop to a known agent whose identity is revoked or expired, or whose DID is deactivated, before signing', async () => {
+    it('refuses a first link or a child hop to a revoked agent (its DID is deactivated) before signing', async () => {
       const root = await handOff(starterDid, parentDid);
-      // Hand-offs the starter signed in its SDK, sent to Helix only once the agents below are revoked.
-      const toChild = await signHandOff(starterDid, childDid);
-      const identity = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
-      // A known agent with an active identity is delegated to as before.
+      // An agent with no credentials here at all is delegated to as before: being revoked is its DID being deactivated.
       await service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req');
-      await service.revokeVC(identity.id, 'req');
       const signerFor = vi.spyOn(service, 'signerFor');
-      statusStore.claimStatusListEntry.mockClear();
-      const revoked = { code: ErrorCode.AGENT_ACTIVE_CREDENTIAL_NOT_FOUND, httpStatus: 404, message: expect.stringContaining(childDid) };
-      await expect(service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject(revoked);
-      await expect(service.registerLink(toChild, starterDid, resolve, 'req')).rejects.toMatchObject(revoked);
-      expect(signerFor).not.toHaveBeenCalled();
-      expect(statusStore.claimStatusListEntry).not.toHaveBeenCalled();
-
-      // An identity that expired without renewal counts as revoked; a renewed one is active again.
-      const expiringDid = await custodialAgent();
-      const expiring = await service.issueIdentity({ agentDid: expiringDid, name: 'y', ownerDid, validUntil: new Date(Date.now() + 60_000) }, 'req');
-      await service.issueHop(root.id, { invoker: expiringDid, allowedAction: ['read:orders'] }, 'req');
-      const expiredRecord = (await vcRepo.findByVcId(expiring.id))!;
-      expiredRecord.expiresAt = new Date(Date.now() - 1000);
-      await expect(service.issueHop(root.id, { invoker: expiringDid, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject({ code: ErrorCode.AGENT_ACTIVE_CREDENTIAL_NOT_FOUND });
-      await service.issueIdentity({ agentDid: expiringDid, name: 'y', ownerDid }, 'req');
-      await service.issueHop(root.id, { invoker: expiringDid, allowedAction: ['read:orders'] }, 'req');
 
       // A deactivated DID is refused with the DID error, whatever its credentials.
       const deactivatedDid = await custodialAgent();
@@ -430,7 +391,7 @@ describe('CredentialService', () => {
 
     it('does not refuse an invoker this server has no record of, and relays other resolution failures', async () => {
       const root = await handOff(starterDid, parentDid);
-      // Unknown DID (not registered, no identity credential here): left to the route authorizer.
+      // Unknown DID (not registered here): left to the route authorizer.
       didService.resolveDID.mockRejectedValueOnce(new HelixError(ErrorCode.DID_NOT_FOUND, 'nope', 404));
       const { hop } = await service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'] }, 'req');
       expect(hop.credentialSubject.invoker).toBe(childDid);
@@ -485,12 +446,14 @@ describe('CredentialService', () => {
   });
 
   describe('listAgentCredentials', () => {
-    it('groups by kind, prefers the active identity and falls back to the latest one', async () => {
-      expect(await service.listAgentCredentials(childDid)).toEqual({ agentDid: childDid, identity: null, attestations: [], hops: [] });
-      const first = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid, validUntil: new Date(Date.now() - 1000) }, 'req');
-      expect((await service.listAgentCredentials(childDid)).identity).toMatchObject({ vcId: first.id, status: 'expired' });
-      const second = await service.issueIdentity({ agentDid: childDid, name: 'x', ownerDid }, 'req');
-      expect((await service.listAgentCredentials(childDid)).identity).toMatchObject({ vcId: second.id, status: 'active' });
+    it('groups by kind: the attestations of the agent and the links given to it, with no identity credential', async () => {
+      expect(await service.listAgentCredentials(childDid)).toEqual({ agentDid: childDid, attestations: [], hops: [] });
+      const [attestation] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:orders'], validUntil: new Date(Date.now() - 1000) }, 'req');
+      const link = await handOff(starterDid, childDid);
+      const listed = await service.listAgentCredentials(childDid);
+      expect(listed.attestations).toEqual([expect.objectContaining({ vcId: attestation!.id, status: 'expired' })]);
+      expect(listed.hops).toEqual([expect.objectContaining({ vcId: link.id, status: 'active' })]);
+      expect(listed).not.toHaveProperty('identity');
     });
 
     it('orders credentials stored in the same millisecond by id', async () => {
@@ -523,9 +486,9 @@ describe('CredentialService', () => {
       const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
       try {
         const rejecting = withTrail({ record: async () => { throw new Error('sink down'); } });
-        expect((await rejecting.issueIdentity({ agentDid: childDid, name: 'a', ownerDid }, 'req-r')).id).toMatch(/^urn:uuid:/);
+        expect((await rejecting.issueAttestations({ agentDid: childDid, capabilities: ['a'] }, 'req-r'))[0]!.id).toMatch(/^urn:uuid:/);
         const throwing = withTrail({ record: () => { throw 'not an error'; } });
-        expect((await throwing.issueIdentity({ agentDid: childDid, name: 'b', ownerDid }, 'req-t')).id).toMatch(/^urn:uuid:/);
+        expect((await throwing.issueAttestations({ agentDid: childDid, capabilities: ['b'] }, 'req-t'))[0]!.id).toMatch(/^urn:uuid:/);
         await vi.waitFor(() => expect(errors).toHaveBeenCalledWith('AUDIT_RECORD_FAILED', 'sink down'));
         expect(errors).toHaveBeenCalledWith('AUDIT_RECORD_FAILED', 'not an error');
       } finally {

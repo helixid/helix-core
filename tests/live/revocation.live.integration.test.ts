@@ -37,7 +37,6 @@ interface StoredCredential {
 }
 
 interface AgentCredentials {
-  identity: StoredCredential;
   attestations: StoredCredential[];
 }
 
@@ -105,8 +104,8 @@ describe('Revocation Live Integration (L3-C)', () => {
       requestedScopes: ['read:orders'],
       requestedDomains: ['https://live-status-list.agent.example.com'],
     });
-    const { identity } = await credentialsOf(agent.did);
-    const status = identity.credential.credentialStatus!;
+    const [attestation] = (await credentialsOf(agent.did)).attestations;
+    const status = attestation!.credential.credentialStatus!;
 
     const read = await readList(status.statusListCredential);
 
@@ -234,23 +233,23 @@ describe('Revocation Live Integration (L3-C)', () => {
       requestedScopes: ['read:orders'],
       requestedDomains: ['https://live-subject-revoker.agent.example.com'],
     });
-    const { identity } = await credentialsOf(agent.did);
+    const [attestation] = (await credentialsOf(agent.did)).attestations;
     const http = supertest(api.baseUrl);
 
     const bySubject = await http
       .post('/v1/revocations')
       .set('x-admin-api-key', api.adminApiKey)
-      .send({ credentialId: identity.vcId, revoker: agent.did });
+      .send({ credentialId: attestation!.vcId, revoker: agent.did });
     expect(bySubject.statusCode).toBe(403);
     expect(JSON.stringify(bySubject.body)).toContain('REVOCATION_FORBIDDEN');
 
-    const noKey = await http.post('/v1/revocations').send({ credentialId: identity.vcId, revoker: api.issuerDid });
+    const noKey = await http.post('/v1/revocations').send({ credentialId: attestation!.vcId, revoker: api.issuerDid });
     expect(noKey.statusCode).toBe(403);
     expect(JSON.stringify(noKey.body)).toContain('ADMIN_AUTH_REQUIRED');
 
     const unsigned = await http.post('/v1/revocations').send({ request: 'not.a.jws' });
     expect([400, 401]).toContain(unsigned.statusCode);
 
-    expect((await credentialsOf(agent.did)).identity.status).toBe('active');
+    expect((await credentialsOf(agent.did)).attestations[0]!.status).toBe('active');
   }, LIVE_HEDERA_TIMEOUT_MS);
 });

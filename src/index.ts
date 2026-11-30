@@ -112,8 +112,8 @@ export type {
   CredentialVcRepository,
   IssueAttestationsInput,
   IssueHopInput,
-  IssueIdentityInput,
   IssueUserRootHopInput,
+  RevokedAgentCredentials,
   StoredCredential,
 } from './services/credentials/credential.service.js';
 export { CustodySigner } from './services/credentials/custody-signer.js';
@@ -205,8 +205,6 @@ export {
 } from './services/consent/signed-request.js';
 export type { JtiStore, SignedRequestClaims, SignedRequestOptions } from './services/consent/signed-request.js';
 export { consentServiceDirectory, consentAgentScopes, consentAgentName } from './services/consent/directory.js';
-export { actsOnUserConsent } from './services/consent/acts-on-user-consent.js';
-export type { ActsOnUserConsentDeps } from './services/consent/acts-on-user-consent.js';
 export type { ServiceDirectorySources } from './services/consent/directory.js';
 export { ConsentRepository, CONSENT_REQUEST_STATUSES } from './repositories/consent.repository.js';
 export type {
@@ -217,4 +215,3 @@ export type {
   UserKeyRow,
 } from './repositories/consent.repository.js';
 export { CONSENT_SQLITE_DDL } from './repositories/drivers/consent.drivers.js';
-export type { CredentialCardOptions } from './services/entity-card/entity-card.source.js';

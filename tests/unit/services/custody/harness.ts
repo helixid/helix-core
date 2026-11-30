@@ -33,6 +33,7 @@ export const CustodyEvents = {
   CUSTODY_KEY_SHREDDED: 'CUSTODY_KEY_SHREDDED',
   CUSTODIAL_SIGNATURE: 'CUSTODIAL_SIGNATURE',
   CUSTODIAL_SIGNING_REFUSED: 'CUSTODIAL_SIGNING_REFUSED',
+  AGENT_REVOKED: 'AGENT_REVOKED',
 } as const;
 
 const METHOD_EVENTS: Record<string, string> = {
@@ -45,6 +46,7 @@ const METHOD_EVENTS: Record<string, string> = {
   keyShredded: CustodyEvents.CUSTODY_KEY_SHREDDED,
   signature: CustodyEvents.CUSTODIAL_SIGNATURE,
   signingRefused: CustodyEvents.CUSTODIAL_SIGNING_REFUSED,
+  agentRevoked: CustodyEvents.AGENT_REVOKED,
 };
 
 /** The custody facts recorded, oldest first, plus the typed trail they went to. */
@@ -109,10 +111,12 @@ export interface Harness {
   dids: DidRepository;
   services: ServiceRepository;
   audit: CustodyAuditCapture;
-  /** Identity credentials issued (story F-1), in order; `vcId` is `vc:test:<n>`. */
+  /** Each issuance of an agent's attestations, in order: what was asked, and the first attestation's id. */
   issued: { input: Record<string, unknown>; vcId: string }[];
-  /** Capability attestations issued, one per scope. */
-  attested: { agentDid: string; capability: string; vcId: string; issuerDid?: string | undefined }[];
+  /** Capability attestations issued, one per scope; `vcId` is `att:test:<n>`. */
+  attested: { agentDid: string; capability: string; vcId: string; issuerDid?: string | undefined; maxDelegationDepth?: number | undefined }[];
+  /** Agents revoked through the credentials (`revokeAgent`). */
+  revokedAgents: string[];
   /** The owner's domain: URL → JSON body (or a status code). */
   web: Map<string, unknown>;
   fetched: string[];
@@ -130,6 +134,7 @@ export function harness(overrides: Partial<CustodyServiceOptions> = {}): Harness
   const trail = new TestAuditTrail();
   const issued: Harness['issued'] = [];
   const attested: Harness['attested'] = [];
+  const revokedAgents: string[] = [];
   const web = new Map<string, unknown>();
   const fetched: string[] = [];
   const now = { value: new Date('2026-11-21T10:00:00Z') };
@@ -149,17 +154,25 @@ export function harness(overrides: Partial<CustodyServiceOptions> = {}): Harness
     didRepository: dids,
     credentials: {
       issuerDid: 'did:web:helix.example',
-      issueIdentity: async (input) => {
-        const vcId = `vc:test:${issued.length + 1}`;
-        issued.push({ input: input as unknown as Record<string, unknown>, vcId });
-        return { id: vcId };
-      },
-      issueAttestations: async (input) =>
-        input.capabilities.map((capability) => {
+      issueAttestations: async (input) => {
+        const ids = input.capabilities.map((capability) => {
           const vcId = `att:test:${attested.length + 1}`;
-          attested.push({ agentDid: input.agentDid, capability, vcId, ...(input.issuerDid === undefined ? {} : { issuerDid: input.issuerDid }) });
+          attested.push({
+            agentDid: input.agentDid,
+            capability,
+            vcId,
+            ...(input.issuerDid === undefined ? {} : { issuerDid: input.issuerDid }),
+            ...(input.maxDelegationDepth === undefined ? {} : { maxDelegationDepth: input.maxDelegationDepth }),
+          });
           return { id: vcId };
-        }),
+        });
+        if (ids.length > 0) issued.push({ input: { ...input, capabilities: [...input.capabilities] } as unknown as Record<string, unknown>, vcId: ids[0]!.id });
+        return ids;
+      },
+      revokeAgent: async (agentDid) => {
+        revokedAgents.push(agentDid);
+        return { attestations: attested.filter((entry) => entry.agentDid === agentDid).map((entry) => entry.vcId), links: [] };
+      },
     },
     services,
     auditTrail: trail,
@@ -180,6 +193,7 @@ export function harness(overrides: Partial<CustodyServiceOptions> = {}): Harness
     audit,
     issued,
     attested,
+    revokedAgents,
     web,
     fetched,
     now,

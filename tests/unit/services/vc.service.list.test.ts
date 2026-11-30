@@ -132,18 +132,17 @@ describe('VCService.listVCs', () => {
     });
   });
 
-  it("takes an identity credential's name (story F-1) as the agent name, and no other credential's", async () => {
+  it("takes only a pre-F-1 credential's agentName as the agent name: a credential's subject name is not one", async () => {
     repository.findMany.mockResolvedValue([
       record({ vcId: 'vc:identity', vcType: 'AgentIdentityCredential', vcJson: { credentialSubject: { id: 'did:web:x:agents:1', name: 'orders-agent' } } }),
       record({ vcId: 'vc:attestation', vcType: 'CapabilityAttestationCredential', vcJson: { credentialSubject: { id: 'did:web:x:agents:1', name: 'read:orders' } } }),
-      record({ vcId: 'vc:identity-unnamed', vcType: 'AgentIdentityCredential', vcJson: { credentialSubject: { id: 'did:web:x:agents:2', name: '' } } }),
     ]);
 
-    const [identity, attestation, unnamed] = await service.listVCs({});
+    const [identity, attestation] = await service.listVCs({});
 
-    expect(identity).toMatchObject({ vcId: 'vc:identity', vcType: 'AgentIdentityCredential', agentName: 'orders-agent' });
+    expect(identity).toMatchObject({ vcId: 'vc:identity', vcType: 'AgentIdentityCredential' });
+    expect(identity).not.toHaveProperty('agentName');
     expect(attestation).not.toHaveProperty('agentName');
-    expect(unnamed).not.toHaveProperty('agentName');
   });
 
   it('returns empty scopes and omits agentName when absent', async () => {

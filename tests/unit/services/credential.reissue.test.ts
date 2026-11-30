@@ -266,12 +266,4 @@ describe('CredentialService as the hop reissuer (story C-E)', () => {
     const revoked = await service.revokeHopsForKid({ did: agentDid, kid: 'a', requestId: 'cmp', bound: { from: new Date(Date.now() - 60_000), until: new Date(Date.now() + 60_000) } });
     expect(revoked.sort()).toEqual([hop.id, 'urn:zcap:legacy'].sort());
   });
-
-  it('reissues the identity credential after a compromise; anything else is not an identity', async () => {
-    const identity = await service.issueIdentity({ agentDid, name: 'bot', ownerDid: helixDid }, 'i');
-    const renewed = await service.reissueIdentity({ vcId: identity.id }, 'cmp');
-    expect(renewed).toMatch(/^urn:uuid:/);
-    expect(renewed).not.toBe(identity.id);
-    expect(await service.reissueIdentity({ vcId: 'urn:uuid:none' }, 'cmp')).toBeNull();
-  });
 });

@@ -2,7 +2,7 @@
 // KYA-OS story L3-H: what the consent service asks the deployment: a known service and its name, and the
 // scopes an agent onboarded here is attested for.
 import { describe, expect, it } from 'vitest';
-import { AgentActiveCredentialNotFoundError, DelegateeNotAnAgentError, HelixError } from '../../../../src/core/index.js';
+import { DelegateeNotAnAgentError, HelixError } from '../../../../src/core/index.js';
 import { consentAgentName, consentAgentScopes, consentServiceDirectory } from '../../../../src/services/consent/directory.js';
 import { MemoryJtiStore } from '../../../../src/services/consent/signed-request.js';
 
@@ -36,7 +36,7 @@ describe('consentAgentScopes', () => {
     const scopesOf = consentAgentScopes({
       getAgentScopes: async (did: string) => {
         if (did === 'did:web:elsewhere') throw new DelegateeNotAnAgentError(did);
-        if (did === 'did:web:revoked') throw new AgentActiveCredentialNotFoundError(did);
+        if (did === 'did:web:revoked') return { scopes: [] };
         if (did === 'did:web:broken') throw new HelixError('VALIDATION_ERROR', 'bad', 400);
         return { scopes: ['orders:read'] };
       },
@@ -61,15 +61,12 @@ describe('MemoryJtiStore', () => {
 });
 
 describe('consentAgentName', () => {
-  it("reads the name on the agent's active identity credential, else nothing", async () => {
-    const base = { subjectDid: 'did:a', scopes: [], issuedAt: '2026-11-01T00:00:00.000Z', expiresAt: null };
-    const summaries = [
-      { ...base, vcId: 'vc:grant', vcType: 'DelegationCredential', agentName: 'Not this', status: 'active' as const, parentVcId: 'vc:root' },
-      { ...base, vcId: 'vc:old', vcType: 'AgentIdentityCredential', agentName: 'Old name', status: 'revoked' as const },
-      { ...base, vcId: 'vc:id', vcType: 'AgentIdentityCredential', agentName: 'Travel Planner Agent', status: 'active' as const },
-    ];
-    const nameOf = consentAgentName({ listVCs: async ({ subjectDid }) => summaries.filter((s) => s.subjectDid === subjectDid) });
+  it('reads the name this deployment recorded for the agent, else nothing', async () => {
+    const names: Record<string, { name?: string }> = { 'did:a': { name: 'Travel Planner Agent' }, 'did:empty': { name: '' }, 'did:unnamed': {} };
+    const nameOf = consentAgentName({ cardDetails: async (did) => names[did] });
     expect(await nameOf('did:a')).toBe('Travel Planner Agent');
+    expect(await nameOf('did:empty')).toBeUndefined();
+    expect(await nameOf('did:unnamed')).toBeUndefined();
     expect(await nameOf('did:unknown')).toBeUndefined();
   });
 });

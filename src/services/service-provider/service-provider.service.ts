@@ -17,12 +17,10 @@ import { randomBytes } from 'node:crypto';
 import {
   ErrorCode,
   HelixError,
-  AgentActiveCredentialNotFoundError,
   DelegateeNotAnAgentError,
   findScopeProblem,
   parseScopes,
   CAPABILITY_ATTESTATION_TYPE,
-  IDENTITY_CREDENTIAL_TYPE,
   attestedCapabilities,
   jsonDigest,
   publicDid,
@@ -154,10 +152,10 @@ export class ServiceProviderService implements IServiceProviderService {
   /**
    * The agent's scopes (story F-1): the capabilities named by its active
    * CapabilityAttestationCredentials, Helix-issued at onboarding or
-   * owner-signed and registered since, each once in issuance order. The agent
-   * must also hold an active AgentIdentityCredential: a grant to an agent
-   * whose identity is revoked or expired could never be honoured. "Active"
-   * is per the database (not revoked, not expired).
+   * owner-signed and registered since, each once in issuance order. An
+   * agent has no identity credential (Harish, 2026-11-30): a revoked agent's
+   * attestations are revoked, so its scopes are none. "Active" is per the
+   * database (not revoked, not expired).
    */
   async getAgentScopes(agentDid: string): Promise<AgentScopesResult> {
     if (typeof agentDid !== 'string' || !agentDid.startsWith('did:')) {
@@ -170,10 +168,6 @@ export class ServiceProviderService implements IServiceProviderService {
     const onboarded = agentKey ? agentKey.subjectType === 'agent' : ((await this.custodialKeys?.isActiveAgent(agentDid)) ?? false);
     if (!onboarded) {
       throw new DelegateeNotAnAgentError(agentDid);
-    }
-    const identities = await this.vcService.listActiveBySubjectDid(agentDid, IDENTITY_CREDENTIAL_TYPE);
-    if (identities.length === 0) {
-      throw new AgentActiveCredentialNotFoundError(agentDid);
     }
     const attestations = await this.vcService.listActiveBySubjectDid(agentDid, CAPABILITY_ATTESTATION_TYPE);
     const named = attestations.filter(

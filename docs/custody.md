@@ -21,9 +21,17 @@ An account can set a preference, `custody.defaultKeyCustody` and `custody.defaul
 
 With no preference set, the default is a Helix-held key on Helix hosting. Holding your own key and hosting your own DID are a choice you make per agent, or once as the account preference. A build that cannot hold keys (the open-source server) states its own default: self-custody on Helix hosting.
 
-## Who issues an agent's identity credential
+## Who signs an agent's credentials
 
-An agent's DID document names a top-level `controller`. On the hosted build it is the agent's account DID; on a build without accounts it is the issuer DID from the environment (`HELIX_ISSUER_DID`, key in `HELIX_SIGNING_KEY`). That DID issues the agent's identity credential, and the credential's revocation entry sits on that DID's own status list, which the Helix API serves. A verifier accepts the list behind an agent's card when it is signed by the controller named in the agent's DID document, so a service needs no status-list configuration to accept Helix agents.
+An agent has no identity credential: it is its DID, its capability attestations and the grants given to it. Its name is on its card only.
+
+An agent's DID document names a top-level `controller`. On the hosted build it is the agent's account DID; on a build without accounts it is the issuer DID from the environment (`HELIX_ISSUER_DID`, key in `HELIX_SIGNING_KEY`). That DID signs the agent's capability attestations, and their revocation entries sit on that DID's own status list, which the Helix API serves. A verifier accepts that list when it is signed by the controller named in the agent's DID document, so a service needs no status-list configuration to accept Helix agents.
+
+Each capability attestation carries the agent's delegation depth limit (`credentialSubject.maxDelegationDepth`, 0 to 5): how many links may sit below the agent in a chain. A service takes the smallest limit among the agent's attestations.
+
+## Revoking an agent
+
+`POST /v1/agents/:did/revoke` revokes every capability attestation the agent holds and every link it issued, with every link below them, then deactivates its DID here: Helix stops serving a Helix-hosted agent's DID document and card (both answer 410), refuses links to it and signs nothing more for it. An own-hosted agent's documents stay wherever its owner serves them.
 
 ## Onboarding
 

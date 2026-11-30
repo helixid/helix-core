@@ -15,6 +15,11 @@
  * `responsibleParty`, a status entry and an `eddsa-jcs-2022` proof. No
  * scopes. Also the optional IdentityVerificationCredential of story C-B
  * (KYC/KYB level on the responsible party, never PII).
+ *
+ * Helix no longer issues the identity credential to any agent: an agent is
+ * its DID, its capability attestations (signed by its account) and its
+ * grants. The builder and verifier stay for the pinned KYA-OS credential
+ * fixtures and their generator.
  */
 
 import { randomUUID } from 'node:crypto';

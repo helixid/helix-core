@@ -56,7 +56,6 @@ describe('AgentService Unit Tests', () => {
 
     credentialService = {
       issuerDid: 'did:key:z6MkHelixIssuer',
-      issueIdentity: vi.fn().mockResolvedValue({ id: 'urn:uuid:identity', credentialSubject: {} }),
       issueAttestations: vi.fn().mockResolvedValue([]),
     };
 

@@ -35,7 +35,11 @@ function service(): { custody: CustodyService; wrapped: WrappedKeyRepository; re
     records,
     keyStore: new DbKeyStore({ table: wrapped, keyEncryptionKey: '7c'.repeat(32) }),
     didRepository: new DidRepository(prisma),
-    credentials: { issuerDid: 'did:web:helix.example', issueIdentity: async () => ({ id: `vc:${suffix}` }), issueAttestations: async () => [] },
+    credentials: {
+      issuerDid: 'did:web:helix.example',
+      issueAttestations: async (input) => input.capabilities.map((capability, index) => ({ id: index === 0 ? `vc:${suffix}` : `vc:${suffix}:${capability}` })),
+      revokeAgent: async () => ({ attestations: [`vc:${suffix}`], links: [] }),
+    },
     services: new ServiceRepository(prisma),
     auditTrail: new TestAuditTrail(),
     host: `helix-${suffix}.example`,
@@ -104,6 +108,16 @@ describe('custody on PostgreSQL', () => {
     expect(activations.filter(Boolean)).toHaveLength(1);
     expect(await first.records.findRecord(did)).toMatchObject({ status: 'active', recheckAttempts: 1, nextRecheckAt: null });
     expect(created.status).toBe('pending_resolution');
+  });
+
+  it('revoking an agent deactivates its DID on PostgreSQL, and Helix signs nothing more for it', async () => {
+    const { custody } = service();
+    const agent = await custody.createAgent({ name: `Revoked ${suffix}`, scopes: ['read:orders'], keyCustody: 'helix' }, context);
+    const revoked = await custody.revokeAgent(agent.did, context);
+    expect(revoked).toMatchObject({ did: agent.did, revokedAttestations: [`vc:${suffix}`], revokedLinks: [], didDeactivated: true });
+    expect((await new DidRepository(prisma).findDidById(agent.did))?.deactivatedAt).toBeInstanceOf(Date);
+    await expect(custody.sign(agent.did, { payload: 'AQID' }, context, 'agent')).rejects.toMatchObject({ code: 'AGENT_REVOKED' });
+    expect((await custody.revokeAgent(agent.did, context)).didDeactivated).toBe(true);
   });
 
   it('stores requestedDomains and maxDelegationDepth on PostgreSQL', async () => {

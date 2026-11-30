@@ -19,8 +19,6 @@ import {
   type AuditEventInput,
   type AuditTrail,
   type PartyRef,
-  type SignedCapabilityAttestation,
-  type SignedIdentityCredential,
 } from '../../core/index.js';
 import type { AgentRepository } from '../../repositories/agent.repository.js';
 import type { DidKeyRepository } from '../../repositories/did-key.repository.js';
@@ -28,7 +26,7 @@ import type { IDIDService } from '../did/IDIDService.js';
 import type { IVCService } from '../vc/IVCService.js';
 import type { IKeyCustody } from '../key-custody/key-custody.js';
 import type { CredentialService } from '../credentials/credential.service.js';
-import type { IAgentService, ChallengeResult } from './IAgentService.js';
+import type { IAgentService, ChallengeResult, OnboardVerifyResult, OnboardWithCustodyResult } from './IAgentService.js';
 
 type DIDVerificationMethodLike = {
   type?: unknown;
@@ -202,14 +200,9 @@ export class AgentService implements IAgentService {
    * `agentKeyRepository`, never returned to the caller.
    */
   async onboardWithCustody(
-    input: { enrollmentToken: string; domains?: string[]; ownerDid?: string },
+    input: { enrollmentToken: string; domains?: string[] },
     requestId: string,
-  ): Promise<{
-    agentDid: string;
-    vcId: string;
-    identity: SignedIdentityCredential;
-    attestations: SignedCapabilityAttestation[];
-  }> {
+  ): Promise<OnboardWithCustodyResult> {
     const { publicKey, encrypted } = this.keyCustody.generateAndEncrypt();
 
     const challenge = await this.processOnboardCreateChallenge(
@@ -237,12 +230,11 @@ export class AgentService implements IAgentService {
         ...(didCreateSignature ? { didCreateSignature } : {}),
       },
       requestId,
-      input.ownerDid === undefined ? {} : { ownerDid: input.ownerDid },
     );
 
     await this.agentKeyRepository.create({ did: result.agentDid, subjectType: 'agent', ...encrypted });
 
-    return { agentDid: result.agentDid, vcId: result.vcId, identity: result.identity, attestations: result.attestations };
+    return { agentDid: result.agentDid, ...(result.vcId === undefined ? {} : { vcId: result.vcId }), attestations: result.attestations };
   }
 
   async processOnboardCreateChallenge(
@@ -346,24 +338,17 @@ export class AgentService implements IAgentService {
   }
 
   /**
-   * Finishes onboarding: creates the DID, then issues the split credential
-   * set of KYA-OS story F-1 — one identity credential (no scopes) naming
-   * `ownerDid` as the responsible party, and one capability attestation per
-   * scope the enrollment token asked for, signed by the Helix issuer. The
-   * returned `vc` and `vcId` are the identity credential.
+   * Finishes onboarding: creates the DID, then issues one capability
+   * attestation per scope the enrollment token asked for (KYA-OS story F-1),
+   * signed by the controller the agent's DID document names (else the Helix
+   * issuer), each carrying the token's delegation depth limit. No identity
+   * credential (Harish, 2026-11-30). The returned `vcId` is the first
+   * attestation's id.
    */
   async processOnboardVerify(
     input: { challengeId: string; signature: string; didCreateSignature?: string },
     requestId: string,
-    options: { ownerDid?: string } = {},
-  ): Promise<{
-    agentDid: string;
-    vc: Record<string, unknown>;
-    hederaTransactionId: string;
-    vcId: string;
-    identity: SignedIdentityCredential;
-    attestations: SignedCapabilityAttestation[];
-  }> {
+  ): Promise<OnboardVerifyResult> {
     const challenge = await this.repository.findChallengeById(input.challengeId);
     if (!challenge || challenge.purpose !== 'agent_onboarding') {
       throw new ChallengeNotFoundError();
@@ -425,21 +410,12 @@ export class AgentService implements IAgentService {
     const scopes = enrollmentToken
       ? (JSON.parse(enrollmentToken.requestedScopes) as string[])
       : ['read:orders'];
-    const agentName = enrollmentToken?.agentName ?? 'Agent';
     const validUntil = enrollmentToken?.expiresAt ?? null;
-    const identity = await this.credentialService.issueIdentity(
-      {
-        agentDid: didResult.did,
-        name: agentName,
-        ownerDid: options.ownerDid ?? this.credentialService.issuerDid,
-        validUntil,
-      },
-      requestId,
-    );
     const attestations = await this.credentialService.issueAttestations(
-      { agentDid: didResult.did, capabilities: scopes, validUntil },
+      { agentDid: didResult.did, capabilities: scopes, validUntil, maxDelegationDepth: enrollmentToken?.maxDelegationDepth ?? 0 },
       requestId,
     );
+    const vcId = attestations[0]?.id;
 
     await this.repository.markChallengeVerified(input.challengeId);
     this.audit({
@@ -456,15 +432,13 @@ export class AgentService implements IAgentService {
       outcome: 'succeeded',
       correlationId: requestId,
       actor: publicDid(didResult.did),
-      details: { family: 'consent', phase: 'credential_verified', consentRef: identity.id },
+      details: { family: 'consent', phase: 'credential_verified', ...(vcId === undefined ? {} : { consentRef: vcId }) },
     });
 
     return {
       agentDid: didResult.did,
-      vc: identity as unknown as Record<string, unknown>,
       hederaTransactionId: didResult.hederaTransactionId,
-      vcId: identity.id,
-      identity,
+      ...(vcId === undefined ? {} : { vcId }),
       attestations,
     };
   }

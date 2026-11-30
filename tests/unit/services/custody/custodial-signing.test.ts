@@ -15,7 +15,7 @@ import {
   verificationMethodOfKey,
   verifyDelegationHop,
   verifyDelegationChainProofs,
-  verifyIdentityCredential,
+  verifyCapabilityAttestation,
   EnvSigner,
   type Signer,
   type DIDDocument,
@@ -158,16 +158,18 @@ describe('delegation hops Helix issues for custodial agents and services (F-3 pa
     ]);
   });
 
-  it('an owner (an account) signs its agent\'s identity with its KeyStore key, ahead of any did_keys key, audited as an owner signature (stories rule 8)', async () => {
+  it('an owner (an account) signs its agent\'s attestations with its KeyStore key, ahead of any did_keys key, audited as an owner signature (stories rule 8)', async () => {
     const h = harness();
     const owner = await h.service.createOwner({ name: 'Acme', keyCustody: 'helix', didHosting: 'helix' }, h.context());
     expect(owner.did).toMatch(/:accounts:[0-9a-f]{32}$/);
-    const agent = await h.service.createAgent({ name: 'Agent', scopes: ['read:orders'], keyCustody: 'helix' }, h.context());
+    const agent = await h.service.createAgent({ name: 'Agent', scopes: ['read:orders'], keyCustody: 'helix', maxDelegationDepth: 3 }, h.context());
     const credentials = await credentialsFor(h);
-    const identity = await credentials.issueIdentity({ agentDid: agent.did, name: 'Agent', ownerDid: owner.did, issuerDid: owner.did }, 'req-owner');
-    expect(identity.issuer).toBe(owner.did);
-    expect((await verifyIdentityCredential(identity, async (did) => (await documentOf(h, did)) as never)).ok).toBe(true);
-    expect(events(h, CustodyEvents.CUSTODIAL_SIGNATURE)).toEqual([expect.objectContaining({ actor: 'custodial-identity', subjectType: 'owner', did: owner.did, requestId: 'req-owner' })]);
+    const [attestation] = await credentials.issueAttestations({ agentDid: agent.did, capabilities: ['write:orders'], issuerDid: owner.did }, 'req-owner');
+    expect(attestation!.issuer).toBe(owner.did);
+    // The agent's limit comes from its custody record, through the attached custodial keys.
+    expect(attestation!.credentialSubject.maxDelegationDepth).toBe(3);
+    expect((await verifyCapabilityAttestation(attestation, async (did) => (await documentOf(h, did)) as never, { subjectDid: agent.did })).ok).toBe(true);
+    expect(events(h, CustodyEvents.CUSTODIAL_SIGNATURE)).toEqual([expect.objectContaining({ actor: 'custodial-attestation', subjectType: 'owner', did: owner.did, requestId: 'req-owner' })]);
     // A self-custody owner signs for itself: Helix has no key for it.
     const selfOwner = await h.service.createOwner({ name: 'Own keys', keyCustody: 'self', didHosting: 'helix', publicKeyJwk: { kty: 'OKP', crv: 'Ed25519', x: 'kcfr0m8Bx1JeMSWgQd5zIlPAMv4YtBtQ_8fHQyGa9u8' } }, h.context());
     await expect(credentials.signerFor(selfOwner.did, 'req')).rejects.toMatchObject({ code: 'AGENT_KEY_NOT_FOUND' });
@@ -249,17 +251,21 @@ describe('delegation hops Helix issues for custodial agents and services (F-3 pa
 describe('the enrollment event', () => {
   it('AGENT_ONBOARDED is logged when an agent becomes active, custodial or self-custody, and not for services', async () => {
     const h = harness();
-    const custodial = await h.service.createAgent({ name: 'Custodial', keyCustody: 'helix' }, h.context());
+    const custodial = await h.service.createAgent({ name: 'Custodial', scopes: ['read:orders'], keyCustody: 'helix' }, h.context());
     const key = clientKey();
-    const created = await h.service.createAgent({ name: 'Own keys', keyCustody: 'self' }, h.context());
+    const created = await h.service.createAgent({ name: 'Own keys', scopes: ['read:orders'], keyCustody: 'self' }, h.context());
     expect(events(h, CustodyEvents.AGENT_ONBOARDED).map((event) => event['agentDid'])).toEqual([custodial.did]);
     const challenge = await h.service.enrollmentChallenge(created.enrollmentToken);
     await h.service.enroll({ enrollmentToken: created.enrollmentToken, publicKeyJwk: key.publicKeyJwk, signature: enrollmentSignature(key, challenge.did, challenge.kid, challenge.nonce) }, h.context({ actor: 'enrollment-token' }));
     await h.service.createService({ name: 'svc', domain: 'svc.example', requiredScopes: ['a'], keyCustody: 'helix' }, h.context());
     expect(events(h, CustodyEvents.AGENT_ONBOARDED)).toEqual([
-      expect.objectContaining({ agentDid: custodial.did, credentialId: 'vc:test:1' }),
-      expect.objectContaining({ agentDid: created.did, credentialId: 'vc:test:2' }),
+      expect.objectContaining({ agentDid: custodial.did, credentialId: 'att:test:1' }),
+      expect.objectContaining({ agentDid: created.did, credentialId: 'att:test:2' }),
     ]);
+    // An agent with no scopes has no credential to name.
+    const bare = await h.service.createAgent({ name: 'Bare', keyCustody: 'helix' }, h.context());
+    expect(events(h, CustodyEvents.AGENT_ONBOARDED).at(-1)).toMatchObject({ agentDid: bare.did });
+    expect(events(h, CustodyEvents.AGENT_ONBOARDED).at(-1)!['credentialId']).toBeUndefined();
   });
 
 });
@@ -267,21 +273,13 @@ describe('the enrollment event', () => {
 describe('Helix does not sign for a revoked agent', () => {
   const sign = (h: Harness, did: string) => h.service.sign(did, { payload: base64UrlEncode(new Uint8Array([1, 2, 3])) }, h.context({ actor: 'account:acc_1' }), 'agent');
 
-  it('refuses with 403 AGENT_REVOKED once the identity credential is revoked, and audits the refusal', async () => {
-    const revoked = new Set<string>();
-    const h = harness({
-      credentials: {
-        issuerDid: 'did:web:helix.example',
-        issueIdentity: async () => ({ id: 'vc:identity:1' }),
-        issueAttestations: async (input) => input.capabilities.map((capability) => ({ id: `att:${capability}` })),
-        isRevoked: async (vcId) => revoked.has(vcId),
-      },
-    });
+  it('refuses with 403 AGENT_REVOKED once the agent is revoked (its DID deactivated), and audits the refusal', async () => {
+    const h = harness();
     const agent = await h.service.createAgent({ name: 'Revocable', scopes: ['read:orders'], keyCustody: 'helix' }, h.context());
     await expect(sign(h, agent.did)).resolves.toMatchObject({ did: agent.did });
-    revoked.add('vc:identity:1');
-    await expect(sign(h, agent.did)).rejects.toMatchObject({ code: 'AGENT_REVOKED', httpStatus: 403, message: `Helix does not sign for ${agent.did}: its identity credential is revoked` });
-    expect(events(h, CustodyEvents.CUSTODIAL_SIGNING_REFUSED)).toEqual([expect.objectContaining({ did: agent.did, code: 'identity_revoked' })]);
+    await h.service.revokeAgent(agent.did, h.context());
+    await expect(sign(h, agent.did)).rejects.toMatchObject({ code: 'AGENT_REVOKED', httpStatus: 403, message: `Helix does not sign for ${agent.did}: its DID is deactivated` });
+    expect(events(h, CustodyEvents.CUSTODIAL_SIGNING_REFUSED)).toEqual([expect.objectContaining({ did: agent.did, code: 'did_deactivated' })]);
     expect(events(h, CustodyEvents.CUSTODIAL_SIGNATURE)).toHaveLength(1);
   });
 
@@ -293,7 +291,7 @@ describe('Helix does not sign for a revoked agent', () => {
     expect(events(h, CustodyEvents.CUSTODIAL_SIGNING_REFUSED)).toEqual([expect.objectContaining({ did: agent.did, code: 'did_deactivated' })]);
   });
 
-  it('signs as before when the credentials cannot say (no isRevoked)', async () => {
+  it('signs for an agent whose DID is active', async () => {
     const h = harness();
     const agent = await h.service.createAgent({ name: 'Plain', keyCustody: 'helix' }, h.context());
     await expect(sign(h, agent.did)).resolves.toMatchObject({ did: agent.did });

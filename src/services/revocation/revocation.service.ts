@@ -21,9 +21,8 @@
  * request is then checked against the chain:
  *
  * - allowed: the credential's direct issuer, any ancestor issuer of its
- *   delegation chain, the root Responsible Party (the root hop's issuer),
- *   and, for an identity credential, its `responsibleParty`;
- * - never the subject (a hop's invoker, an identity's or attestation's
+ *   delegation chain and the root Responsible Party (the root hop's issuer);
+ * - never the subject (a hop's invoker, an attestation's
  *   `credentialSubject.id`), whoever else it is.
  *
  * Then the target and, recursively, every descendant hop are revoked in one
@@ -43,7 +42,6 @@ import {
   DELEGATION_CREDENTIAL_TYPE,
   ErrorCode,
   HelixError,
-  IDENTITY_CREDENTIAL_TYPE,
   InvalidJWSError,
   readJwsHeader,
   signJws,
@@ -243,7 +241,6 @@ export class RevocationService {
       }
     } else {
       if (typeof subject['id'] === 'string') subjects.add(subject['id']);
-      if (typesOf(vc).includes(IDENTITY_CREDENTIAL_TYPE) && typeof subject['responsibleParty'] === 'string') allowed.add(subject['responsibleParty']);
     }
     return { allowed, subjects };
   }

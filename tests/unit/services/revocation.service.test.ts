@@ -152,13 +152,13 @@ describe('signed per-issuer status lists', () => {
     expect(root.credentialStatus.statusListCredential).toBe(`${API}/v1/status-list/${statusListIdFor(root.issuer, helixDid)}`);
     expect(child.credentialStatus.statusListCredential).toBe(`${API}/v1/status-list/${statusListIdFor(child.issuer, helixDid)}`);
     expect((await w.served(statusListIdFor(root.issuer, helixDid))).issuer).toBe(root.issuer);
-    // What the Helix issuer signs (an identity credential) sits on its default list.
-    const identity = await w.credentials.issueIdentity({ agentDid: child.credentialSubject.invoker!, name: 'a', ownerDid }, 'req');
-    expect(identity.credentialStatus.statusListCredential).toBe(`${API}/v1/status-list/${DEFAULT_STATUS_LIST_ID}`);
+    // What the Helix issuer signs (an attestation where Helix is the controller) sits on its default list.
+    const [helixSigned] = await w.credentials.issueAttestations({ agentDid: child.credentialSubject.invoker!, capabilities: ['orders:read'] }, 'req');
+    expect(helixSigned!.credentialStatus.statusListCredential).toBe(`${API}/v1/status-list/${DEFAULT_STATUS_LIST_ID}`);
     const helixList = await w.statusLists.getSigned(DEFAULT_STATUS_LIST_ID);
     expect(helixList).toMatchObject({
       '@context': ['https://www.w3.org/ns/credentials/v2'],
-      id: identity.credentialStatus.statusListCredential,
+      id: helixSigned!.credentialStatus.statusListCredential,
       type: ['VerifiableCredential', 'BitstringStatusListCredential'],
       issuer: helixDid,
       validFrom: '2026-06-01T00:00:00.000Z',
@@ -374,14 +374,14 @@ describe('POST /v1/revocations service: revoke(credentialId, revokerSigner)', ()
     }
   });
 
-  it('revoking a parent hop leaves the hops above it and the agent identity alone', async () => {
+  it("revoking a parent hop leaves the hops above it and the agent's attestations alone", async () => {
     const { root, child, grand, childDid } = await chainOf(w);
-    const identity = await w.credentials.issueIdentity({ agentDid: childDid, name: 'child', ownerDid }, 'req');
+    const [attestation] = await w.credentials.issueAttestations({ agentDid: childDid, capabilities: ['orders:read'] }, 'req');
     // The direct issuer of the child hop is its parent's delegate.
     const outcome = await w.revocations.revoke(child.id, await w.credentials.signerFor(child.issuer), 'req');
     expect(outcome.revoked).toEqual([child.id, grand.id]);
     expect(await w.bitOf(root)).toBe(0);
-    expect(await w.bitOf(identity)).toBe(0);
+    expect(await w.bitOf(attestation!)).toBe(0);
   });
 
   it('allows the direct issuer, an ancestor issuer and the root; refuses the subject and strangers', async () => {
@@ -401,12 +401,10 @@ describe('POST /v1/revocations service: revoke(credentialId, revokerSigner)', ()
     expect((await w.revocations.revoke(root.id, starter.signer, 'req')).revoked).toEqual([root.id]);
   });
 
-  it('an identity credential: its issuer and its responsibleParty may revoke it, the agent may not', async () => {
+  it('an attestation: its issuer may revoke it; the agent and anyone else may not', async () => {
     const agent = await w.custodial();
-    const identity = await w.credentials.issueIdentity({ agentDid: agent.did, name: 'a', ownerDid }, 'req');
-    await expect(w.revocations.revoke(identity.id, agent.signer, 'req')).rejects.toMatchObject({ httpStatus: 403 });
-    expect((await w.revocations.revoke(identity.id, ownerSigner, 'req')).revoked).toEqual([identity.id]);
     const [attestation] = await w.credentials.issueAttestations({ agentDid: agent.did, capabilities: ['orders:read'] }, 'req');
+    await expect(w.revocations.revoke(attestation!.id, agent.signer, 'req')).rejects.toMatchObject({ httpStatus: 403 });
     await expect(w.revocations.revoke(attestation!.id, ownerSigner, 'req')).rejects.toMatchObject({ httpStatus: 403 });
     expect((await w.revocations.revoke(attestation!.id, helixSigner, 'req')).revoked).toEqual([attestation!.id]);
   });

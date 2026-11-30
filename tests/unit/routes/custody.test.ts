@@ -217,13 +217,14 @@ describe('custody routes', () => {
   });
 
   it('POST /v1/agents with an enrollmentToken goes unchanged to story F-1 token onboarding, without the custody authorization', async () => {
-    const onboardWithCustody = vi.fn(async () => ({ agentDid: 'did:web:h:agents:t', vcId: 'vc:1', identity: { id: 'vc:1' }, attestations: [{ id: 'att:1' }] }));
+    const onboardWithCustody = vi.fn(async () => ({ agentDid: 'did:web:h:agents:t', vcId: 'att:1', attestations: [{ id: 'att:1' }] }));
     const { enrollmentOnboardingHandler } = await import('../../../src/routes/agent/index.js');
     const a = await app({ enrollmentOnboarding: enrollmentOnboardingHandler({ onboardWithCustody } as never) });
     const onboarded = await post(a, '/v1/agents', { enrollmentToken: 'tok', domains: ['orders.example'], ownerDid: 'did:web:owner.example' }, {});
     expect(onboarded.statusCode, onboarded.body).toBe(201);
-    expect(onboarded.json()).toEqual({ agentDid: 'did:web:h:agents:t', identity: { id: 'vc:1' }, attestations: [{ id: 'att:1' }] });
-    expect(onboardWithCustody).toHaveBeenCalledWith({ enrollmentToken: 'tok', domains: ['orders.example'], ownerDid: 'did:web:owner.example' }, expect.any(String));
+    // The agent's attestations, and no identity credential; an ownerDid in the body is not used.
+    expect(onboarded.json()).toEqual({ agentDid: 'did:web:h:agents:t', attestations: [{ id: 'att:1' }] });
+    expect(onboardWithCustody).toHaveBeenCalledWith({ enrollmentToken: 'tok', domains: ['orders.example'] }, expect.any(String));
     // A custody create still needs the admin key, and never reaches the token onboarding.
     expect((await post(a, '/v1/agents', { name: 'NoKey', keyCustody: 'helix' }, {})).statusCode).toBe(403);
     expect((await post(a, '/v1/agents', { name: 'Custodial', keyCustody: 'helix' })).statusCode).toBe(201);
@@ -231,6 +232,25 @@ describe('custody routes', () => {
     // Without the handler, an enrollmentToken body is a custody create like any other (and needs a name).
     const plain = await app();
     expect((await post(plain, '/v1/agents', { enrollmentToken: 'tok' })).statusCode).toBe(400);
+  });
+
+  it('POST /v1/agents/:did/revoke revokes the agent: its attestations, then its DID, so its card and document answer 410', async () => {
+    const a = await app();
+    const agent = (await post(a, '/v1/agents', { name: 'Revocable', scopes: ['read:orders', 'write:orders'], keyCustody: 'helix' })).json() as { did: string; documents: { cardUrl: string; didDocumentUrl: string } };
+    const cardPath = new URL(agent.documents.cardUrl).pathname;
+    const documentPath = new URL(agent.documents.didDocumentUrl).pathname;
+    expect((await a.app.inject({ method: 'GET', url: cardPath })).statusCode).toBe(200);
+    expect((await post(a, `/v1/agents/${enc(agent.did)}/revoke`, {}, {})).statusCode).toBe(403);
+    const revoked = await post(a, `/v1/agents/${enc(agent.did)}/revoke`, {});
+    expect(revoked.statusCode, revoked.body).toBe(200);
+    expect(revoked.json()).toMatchObject({ did: agent.did, status: 'active', revokedAttestations: ['att:test:1', 'att:test:2'], revokedLinks: [], didDeactivated: true });
+    expect(a.h.revokedAgents).toEqual([agent.did]);
+    expect((await a.app.inject({ method: 'GET', url: cardPath })).statusCode).toBe(410);
+    expect((await a.app.inject({ method: 'GET', url: documentPath })).statusCode).toBe(410);
+    // A service is not an agent; an unknown DID is not found.
+    const svc = (await post(a, '/v1/services', { name: 'svc', domain: 'svc.example', requiredScopes: ['a'], keyCustody: 'helix' })).json() as { did: string };
+    expect((await post(a, `/v1/agents/${enc(svc.did)}/revoke`, {})).statusCode).toBe(404);
+    expect((await post(a, `/v1/agents/${enc('did:web:helix.example:agents:none')}/revoke`, {})).statusCode).toBe(404);
   });
 
   it('the package exports the token onboarding handler, so a consuming server (helixid) wires POST /v1/agents as core does', async () => {
@@ -243,7 +263,7 @@ describe('custody routes', () => {
     const { default: agentRoutes } = await import('../../../src/routes/agent/index.js');
     for (const [createAgentRoute, expected] of [[false, 404], [undefined, 201]] as const) {
       const instance = Fastify({ logger: false });
-      const agentService = { onboardWithCustody: vi.fn(async () => ({ agentDid: 'd', vcId: 'v', identity: {}, attestations: [] })) };
+      const agentService = { onboardWithCustody: vi.fn(async () => ({ agentDid: 'd', attestations: [] })) };
       await instance.register(agentRoutes, { prefix: '/v1', agentService: agentService as never, ...(createAgentRoute === undefined ? {} : { createAgentRoute }) });
       const res = await instance.inject({ method: 'POST', url: '/v1/agents', payload: { enrollmentToken: 'tok' } });
       expect(res.statusCode, String(createAgentRoute)).toBe(expected);
@@ -399,19 +419,22 @@ describe('the account is the agent\'s owner (F-3 follow-up: responsibleParty ===
     const a = await app({ ownerDidOf: () => 'did:web:helix.example:accounts:acc-1' });
     const custodial = await post(a, '/v1/agents', { name: 'Owned', scopes: ['read:orders'], keyCustody: 'helix' });
     expect(custodial.statusCode, custodial.body).toBe(201);
-    expect(a.h.issued.at(-1)!.input).toMatchObject({ agentDid: custodial.json().did, ownerDid: 'did:web:helix.example:accounts:acc-1' });
+    expect(await a.h.records.findRecord(custodial.json().did)).toMatchObject({ ownerDid: 'did:web:helix.example:accounts:acc-1' });
     // The same DID in the body is fine; any other is refused before anything is created.
     expect((await post(a, '/v1/agents', { name: 'Same', keyCustody: 'helix', ownerDid: 'did:web:helix.example:accounts:acc-1' })).statusCode).toBe(201);
     const refused = await post(a, '/v1/agents', { name: 'Other', keyCustody: 'helix', ownerDid: 'did:web:someone-else.example' });
     expect(refused.statusCode).toBe(400);
     expect(refused.json().error.message).toContain("account's DID");
-    expect(a.h.issued).toHaveLength(2);
+    expect(a.h.issued).toHaveLength(1);
+    expect((await a.h.records.listRecords()).map((record) => record.name).sort()).toEqual(['Owned', 'Same']);
   });
 
-  it('without accounts the body\'s ownerDid is kept, else the Helix issuer answers for the agent', async () => {
+  it('without accounts the body\'s ownerDid is kept on the record, and the Helix issuer is the controller either way', async () => {
     const a = await app();
-    await post(a, '/v1/agents', { name: 'Named', keyCustody: 'helix', ownerDid: 'did:web:owner.example' });
-    await post(a, '/v1/agents', { name: 'Unnamed', keyCustody: 'helix' });
-    expect(a.h.issued.map((entry) => entry.input['ownerDid'])).toEqual(['did:web:owner.example', 'did:web:helix.example']);
+    const named = (await post(a, '/v1/agents', { name: 'Named', keyCustody: 'helix', ownerDid: 'did:web:owner.example' })).json();
+    const unnamed = (await post(a, '/v1/agents', { name: 'Unnamed', keyCustody: 'helix' })).json();
+    expect(await a.h.records.findRecord(named.did)).toMatchObject({ ownerDid: 'did:web:owner.example' });
+    expect(await a.h.records.findRecord(unnamed.did)).toMatchObject({ ownerDid: null });
+    expect([named.documents.didDocument.controller, unnamed.documents.didDocument.controller]).toEqual(['did:web:helix.example', 'did:web:helix.example']);
   });
 });

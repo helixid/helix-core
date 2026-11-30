@@ -14,8 +14,11 @@
  * Capability attestations (story F-1 point 2, story C-B): one
  * `CapabilityAttestationCredential` per scope. `credentialSubject.id` is the
  * agent DID (the card id), `capability` the scope name, `validUntil` bounds
- * it and a Bitstring status entry revokes it. The owner signs them through
- * the SDK; the Helix issuer signs when the owner has no key.
+ * it and a Bitstring status entry revokes it. `maxDelegationDepth`, when
+ * present, is the agent's delegation depth limit: how many links may sit
+ * below the agent in a chain (0 to 5); a service takes the smallest limit
+ * among the agent's attestations. The agent's account signs them, through
+ * Helix or through the SDK.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -39,9 +42,21 @@ export interface BuildCapabilityAttestationInput {
   capability: string;
   validUntil: string;
   statusEntry: BitstringStatusEntry;
+  /** The agent's delegation depth limit, a whole number from 0 to 5. Left out: the attestation carries none. */
+  maxDelegationDepth?: number;
   id?: string;
   validFrom?: string;
   proofCreated?: string;
+}
+
+/** The highest delegation depth limit an attestation may carry. */
+export const MAX_ATTESTED_DELEGATION_DEPTH = 5;
+
+/** A delegation depth limit is a whole number from 0 to 5. */
+export function requireDelegationDepth(value: number): void {
+  if (!Number.isInteger(value) || value < 0 || value > MAX_ATTESTED_DELEGATION_DEPTH) {
+    throw new Error(`maxDelegationDepth must be a whole number from 0 to ${MAX_ATTESTED_DELEGATION_DEPTH}`);
+  }
 }
 
 /** Scope names follow the Helix scope rule: no whitespace, non-empty. */
@@ -58,6 +73,7 @@ export async function buildCapabilityAttestation(
   requireDid(input.subjectDid, 'subjectDid');
   requireCapability(input.capability);
   if (typeof input.validUntil !== 'string') throw new Error('validUntil is required');
+  if (input.maxDelegationDepth !== undefined) requireDelegationDepth(input.maxDelegationDepth);
   const credential: CapabilityAttestationCredential = {
     '@context': [VC_V2_CONTEXT, HELIX_CONTEXT],
     id: input.id ?? `urn:uuid:${randomUUID()}`,
@@ -65,7 +81,11 @@ export async function buildCapabilityAttestation(
     issuer: signer.did,
     validFrom: input.validFrom ?? new Date().toISOString(),
     validUntil: input.validUntil,
-    credentialSubject: { id: input.subjectDid, capability: input.capability },
+    credentialSubject: {
+      id: input.subjectDid,
+      capability: input.capability,
+      ...(input.maxDelegationDepth === undefined ? {} : { maxDelegationDepth: input.maxDelegationDepth }),
+    },
     credentialStatus: input.statusEntry,
   };
   const signed = await signDataIntegrity(
@@ -94,7 +114,7 @@ export function isRevokedIn(statusEntry: BitstringStatusEntry, encodedList: stri
 }
 
 export type AttestationVerification =
-  | { ok: true; credential: SignedCapabilityAttestation; capability: string; issuer: string }
+  | { ok: true; credential: SignedCapabilityAttestation; capability: string; issuer: string; maxDelegationDepth?: number }
   | CredentialRefusal;
 
 export interface VerifyAttestationOptions {
@@ -147,5 +167,11 @@ export async function verifyCapabilityAttestation(
   if (options.statusList !== undefined && isRevokedIn(credential.credentialStatus, options.statusList.credentialSubject.encodedList)) {
     return { ok: false, reason: 'credential_revoked', message: 'the status list marks this credential revoked' };
   }
-  return { ok: true, credential, capability: subject.capability, issuer: credential.issuer };
+  return {
+    ok: true,
+    credential,
+    capability: subject.capability,
+    issuer: credential.issuer,
+    ...(subject.maxDelegationDepth === undefined ? {} : { maxDelegationDepth: subject.maxDelegationDepth }),
+  };
 }

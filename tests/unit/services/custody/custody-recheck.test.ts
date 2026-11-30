@@ -12,7 +12,7 @@ const MINUTE = 60 * 1000;
 
 async function pendingAgent(h: Harness, path: string, host = 'owner.example'): Promise<OnboardingResult> {
   const did = `did:web:${host}:agents:${path}`;
-  const created = await h.service.createAgent({ name: path, keyCustody: 'helix', didHosting: 'own', did }, h.context());
+  const created = await h.service.createAgent({ name: path, scopes: ['read:orders'], keyCustody: 'helix', didHosting: 'own', did }, h.context());
   expect(created.status).toBe('pending_resolution');
   return created;
 }
@@ -48,9 +48,9 @@ describe('CustodyService.recheckPending', () => {
     later(h, 8 * MINUTE);
     const onActivated = vi.fn();
     const run = await h.service.recheckPending(onActivated);
-    expect(run.activated).toEqual([expect.objectContaining({ did: created.did, status: 'active', vcId: 'vc:test:1' })]);
+    expect(run.activated).toEqual([expect.objectContaining({ did: created.did, status: 'active', vcId: 'att:test:1' })]);
     expect(onActivated).toHaveBeenCalledWith(expect.objectContaining({ did: created.did, status: 'active' }), expect.stringMatching(/^custody-recheck:[0-9a-f]{16}$/));
-    expect(await h.records.findRecord(created.did)).toMatchObject({ status: 'active', nextRecheckAt: null, credentialVcId: 'vc:test:1' });
+    expect(await h.records.findRecord(created.did)).toMatchObject({ status: 'active', nextRecheckAt: null, credentialVcId: 'att:test:1' });
     const requestId = onActivated.mock.calls[0]![1] as string;
     expect(events(h, CustodyEvents.CUSTODY_ACTIVATED)).toEqual([expect.objectContaining({ actor: RECHECK_ACTOR, did: created.did, resolution: 'verified', requestId })]);
     expect(events(h, CustodyEvents.AGENT_ONBOARDED)).toEqual([expect.objectContaining({ agentDid: created.did, requestId })]);
@@ -148,11 +148,10 @@ describe('CustodyService.recheckPending', () => {
       didRepository: h.dids,
       credentials: {
         issuerDid: 'did:web:helix.example',
-        issueIdentity: async () => {
+        issueAttestations: async () => {
           if (fail) throw new Error('issuer down');
-          return { id: 'vc:late' };
+          return [{ id: 'vc:late' }];
         },
-        issueAttestations: async () => [],
       },
     });
     const created = await pendingAgent(h, 'flaky');

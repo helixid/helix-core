@@ -15,7 +15,9 @@
  * optional IdentityVerificationCredential of story C-B.
  *
  * - identity: who the agent is and who answers for it (`responsibleParty`);
- *   no scopes, reissued only on rotation or offboarding;
+ *   no scopes. Helix issues it to no agent any more (an agent is its DID,
+ *   its capability attestations and its grants); the format stays for the
+ *   pinned KYA-OS fixtures;
  * - capability attestation: one per scope, what the agent may claim on its
  *   Entity Card (SPEC-ENTITY-CARD.md §9.2);
  * - delegation hop: one `DelegationCredential` per hop in the SPEC.md §6.10
@@ -85,6 +87,8 @@ export interface CapabilityAttestationCredential {
   credentialSubject: {
     id: string;
     capability: string;
+    /** The agent's delegation depth limit (0 to 5): how many links may sit below the agent in a chain. */
+    maxDelegationDepth?: number;
   };
   credentialStatus: BitstringStatusEntry;
 }

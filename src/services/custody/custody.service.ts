@@ -153,30 +153,28 @@ export interface CustodyDidRecords {
   }): Promise<unknown>;
   findDidById(did: string): Promise<{ didDocument: unknown; deactivatedAt?: Date | null } | null>;
   updateDidDocument(did: string, didDocument: unknown, update: { updateType: string; hederaTransactionId: string; payload: unknown }): Promise<unknown>;
+  /** Marks the DID deactivated: Helix stops serving its documents (410) and signs nothing more for it. Needed by `revokeAgent`. */
+  deactivateDid?(did: string, deactivatedAt: Date): Promise<unknown>;
 }
 
 /**
- * Credential issuance for custody agents: story F-1's identity credential and
- * one capability attestation per scope, as every agent gets them
- * (CredentialService implements this). Key custody and DID hosting are not
- * in the credential: they stay in the custody record, where the conformance
- * report and the `custody: helix` label read them.
+ * Credential issuance for custody agents: one capability attestation per
+ * scope, each carrying the agent's delegation depth limit (CredentialService
+ * implements this). An agent has no identity credential (Harish,
+ * 2026-11-30): its name is on its card, its controller in its DID document.
+ * Key custody and DID hosting stay in the custody record, where the
+ * conformance report and the `custody: helix` label read them.
  */
 export interface CustodyCredentials {
-  /** The responsible party of record when an agent names no owner (the Helix issuer). */
+  /** The controller of record when an agent names no owner (the Helix issuer). */
   readonly issuerDid: string;
-  /** `issuerDid`: the agent's controller, which signs the credential and lists its revocation entry. */
-  issueIdentity(input: { agentDid: string; name: string; ownerDid: string; issuerDid?: string | undefined }, requestId: string): Promise<{ id: string }>;
-  /** `issuerDid`: the agent's controller, which signs each attestation as it signs the identity credential. */
-  issueAttestations(input: { agentDid: string; capabilities: readonly string[]; issuerDid?: string | undefined }, requestId: string): Promise<readonly { id: string }[]>;
-  /**
-   * Story C-E point 5: a fresh identity credential for the same agent after a
-   * key compromise, so the card's backing credential and revocation entry are
-   * new; resolves to its id, or null when `vcId` is not an identity.
-   */
-  reissueIdentity?(input: { vcId: string; agentDid: string }, requestId: string): Promise<string | null>;
-  /** Whether the credential is revoked: Helix does not sign for an agent whose identity credential is. */
-  isRevoked?(vcId: string): Promise<boolean>;
+  /** `issuerDid`: the agent's controller, which signs each attestation; `maxDelegationDepth`: the agent's limit, written on each. */
+  issueAttestations(
+    input: { agentDid: string; capabilities: readonly string[]; issuerDid?: string | undefined; maxDelegationDepth?: number | undefined },
+    requestId: string,
+  ): Promise<readonly { id: string }[]>;
+  /** Revokes the agent's attestations and the links it issued, with every link below them (`revokeAgent`). */
+  revokeAgent?(agentDid: string, requestId: string): Promise<{ attestations: string[]; links: string[] }>;
 }
 
 export interface CustodyServices {
@@ -200,18 +198,17 @@ export interface CustodyServiceOptions {
   host: string;
   /**
    * What an agent's credentials put on its card (F-3 parity): its
-   * attestations, responsible party and revocation entry, as the hosted card
-   * route publishes them (`credentialCardDetails`). With it, an active
-   * agent's documents carry them too, so an owner hosting its own did:web
-   * republishes a card that says the same.
+   * attestations, as the hosted card route publishes them
+   * (`credentialCardDetails`). With it, an active agent's documents carry
+   * them too, so an owner hosting its own did:web republishes a card that
+   * says the same.
    */
   credentialDetails?: ((did: string, subjectType: string) => Promise<EntityCardDetails | undefined>) | undefined;
   /** The origin Helix-hosted documents are reachable at, when it is not `https://<host>`. */
   publicOrigin?: string | undefined;
   /**
    * Every agent's DID document names a top-level `controller`, and that DID
-   * issues the agent's identity credential and keeps its revocation entry
-   * (Harish, 2026-11-28). On: the controller is the agent's account DID, the
+   * signs the agent's capability attestations (Harish, 2026-11-28). On: the controller is the agent's account DID, the
    * owner DID the account system sets when the agent is created
    * (`ownerDidOf`; enterprise: the account's issuer DID). Off, where there
    * are no accounts (helixid), or for an agent with no owner DID: the
@@ -273,10 +270,9 @@ export interface CustodyContext {
   defaults?: CustodyDefaults | undefined;
   /**
    * The caller's own DID when it acts for an account (F-3 follow-up, Harish
-   * 2026-11-23): an agent it creates names it as owner, so the identity
-   * credential's and the card's `responsibleParty` is the account, and the
-   * account roots the agent's delegation chains (`responsibleParty ===
-   * issuer(root)`). An `ownerDid` in the request must be this DID.
+   * 2026-11-23): an agent it creates names it as owner, so the account is
+   * the controller its DID document names and the issuer of its capability
+   * attestations. An `ownerDid` in the request must be this DID.
    */
   owner?: string | undefined;
 }
@@ -297,7 +293,7 @@ export interface CreateAgentInput extends ChoiceInput {
    * as `#domain-N` LinkedDomains service entries, as the agent-create route did.
    */
   requestedDomains?: string[] | undefined;
-  /** How deep the agent may delegate: a whole number from 0 (the default) to 5, written on its identity credential. */
+  /** How deep the agent may delegate: a whole number from 0 (the default) to 5, written on each of its capability attestations. */
   maxDelegationDepth?: number | undefined;
   ownerDid?: string | undefined;
   /** Enrollment token lifetime in whole days (self-custody). Default one day. */
@@ -342,6 +338,7 @@ export interface CustodyView {
   conformant: boolean;
   status: CustodyRecordRow['status'];
   kid: string | null;
+  /** An agent's first capability attestation, issued at creation; null before then or for an agent created with no scopes. */
   credentialVcId: string | null;
   keys: CustodyKeyView[];
 }
@@ -361,6 +358,7 @@ export interface OnboardingResult extends CustodyView {
   documents?: PublishedDocuments;
   /** `own` hosting: the documents must be published at the owner's domain, then `activate`. */
   publishRequired?: boolean;
+  /** The agent's first capability attestation, when this call issued its attestations. */
   vcId?: string;
   service?: ServiceRecord;
 }
@@ -400,6 +398,20 @@ export interface RotateKeyInput extends Omit<ChangeCustodyInput, 'keyCustody'> {
   keyCustody?: unknown;
   /** SDK `rotateKey()`: the current key's signature over the same rotation message (base64url). */
   currentKeyProof?: { signature?: unknown } | undefined;
+}
+
+/** What revoking an agent did. */
+export interface RevokeAgentResult extends CustodyView {
+  /** The capability attestations revoked. */
+  revokedAttestations: string[];
+  /** The links the agent issued, revoked with every link below them. */
+  revokedLinks: string[];
+  /**
+   * Whether the agent's DID is deactivated here: Helix no longer serves a
+   * Helix-hosted agent's DID document and card (410) and signs nothing more
+   * for it. An own-hosted agent's documents stay wherever its owner serves them.
+   */
+  didDeactivated: boolean;
 }
 
 export interface RevokeKeyResult extends CustodyView {
@@ -833,13 +845,43 @@ export class CustodyService implements CustodialKeys {
     return { did, kid, alg: 'EdDSA', signature: base64UrlEncode(signature) };
   }
 
-  /** Why Helix must not sign for the subject any more: its DID is deactivated or its identity credential revoked. */
-  private async revocationOf(record: CustodyRecordRow): Promise<{ code: 'did_deactivated' | 'identity_revoked'; reason: string } | undefined> {
+  /** Why Helix must not sign for the subject any more: its DID is deactivated (a revoked agent's is). */
+  private async revocationOf(record: CustodyRecordRow): Promise<{ code: 'did_deactivated'; reason: string } | undefined> {
     if ((await this.options.didRepository.findDidById(record.did))?.deactivatedAt) return { code: 'did_deactivated', reason: 'its DID is deactivated' };
-    if (record.credentialVcId && (await this.options.credentials.isRevoked?.(record.credentialVcId))) {
-      return { code: 'identity_revoked', reason: 'its identity credential is revoked' };
-    }
     return undefined;
+  }
+
+  // ------------------------------------------------------------- revocation
+
+  /**
+   * Revokes an agent (Harish, 2026-11-30): every capability attestation it
+   * holds and every link it issued, with every link below them; then its DID
+   * is deactivated here, so Helix stops serving a Helix-hosted agent's DID
+   * document and card (the routes answer 410), refuses links to it, and
+   * signs nothing more for it. Revoking an agent already revoked revokes
+   * whatever it gained since and changes nothing else.
+   */
+  async revokeAgent(did: string, context: CustodyContext): Promise<RevokeAgentResult> {
+    const record = await this.requireRecord(did, 'agent');
+    const revoked = (await this.options.credentials.revokeAgent?.(did, context.requestId)) ?? { attestations: [], links: [] };
+    const stored = await this.options.didRepository.findDidById(did);
+    let didDeactivated = Boolean(stored?.deactivatedAt);
+    if (stored && !didDeactivated && this.options.didRepository.deactivateDid) {
+      await this.options.didRepository.deactivateDid(did, this.clock());
+      evictDIDCache(did);
+      await this.options.didCache?.delete(did);
+      didDeactivated = true;
+    }
+    this.audit.agentRevoked({
+      requestId: context.requestId,
+      actor: context.actor,
+      subjectType: 'agent',
+      did,
+      attestations: revoked.attestations.length,
+      links: revoked.links.length,
+      didDeactivated,
+    });
+    return { ...(await this.view(record)), revokedAttestations: revoked.attestations, revokedLinks: revoked.links, didDeactivated };
   }
 
   // ---------------------------------------------------- rotation (story C-E)
@@ -938,8 +980,8 @@ export class CustodyService implements CustodialKeys {
       if (previousKeyShredded) this.audit.keyShredded({ requestId: context.requestId, actor: context.actor, subjectType: record.subjectType, did, kid: previous.kid });
     }
 
-    // The identity credential carries no custody facts (story F-1), so a
-    // rotation keeps it; the custody record says which key is current.
+    // No credential carries custody facts (story F-1), so a rotation reissues
+    // none; the custody record says which key is current.
     record = await this.options.records.updateRecord(did, { keyCustody: target, kid: newKid });
     const keysNow = await this.options.records.listKeys(did);
     const hopReissue = await this.hopReissuer.reissueHopsForKid({ did, oldKid: previous.kid, newKid, requestId: context.requestId, bound: boundWindow(keysNow, previous.kid) });
@@ -980,11 +1022,11 @@ export class CustodyService implements CustodialKeys {
    * in the DID document marked `revoked`, so nothing it signed is accepted
    * any more; its overlap ends; every delegation hop bound to it is revoked
    * through the status lists, cascading (L3-C); a Helix-held copy is
-   * shredded; and the card's backing credential is reissued, so the card
-   * names the current key and a fresh revocation entry.
+   * shredded; and the documents are republished, so the card names the
+   * current key.
    */
   async revokeKey(did: string, kid: unknown, context: CustodyContext, expectedSubjectType?: CustodySubjectType): Promise<RevokeKeyResult> {
-    let record = await this.requireRecord(did, expectedSubjectType);
+    const record = await this.requireRecord(did, expectedSubjectType);
     if (typeof kid !== 'string' || kid.length === 0) throw new ValidationError('kid is required');
     const fullKid = verificationMethodId(did, kid);
     const key = (await this.options.records.listKeys(did)).find((candidate) => candidate.kid === fullKid);
@@ -999,11 +1041,6 @@ export class CustodyService implements CustodialKeys {
       this.audit.keyShredded({ requestId: context.requestId, actor: context.actor, subjectType: record.subjectType, did, kid: fullKid });
     }
     const revokedHops = (await this.hopReissuer.revokeHopsForKid?.({ did, kid: fullKid, requestId: context.requestId, bound: boundWindow(await this.options.records.listKeys(did), fullKid) })) ?? [];
-    let credentialVcId = record.credentialVcId;
-    if (record.subjectType === 'agent' && record.credentialVcId && this.options.credentials.reissueIdentity) {
-      credentialVcId = (await this.options.credentials.reissueIdentity({ vcId: record.credentialVcId, agentDid: did }, context.requestId)) ?? record.credentialVcId;
-      if (credentialVcId !== record.credentialVcId) record = await this.options.records.updateRecord(did, { credentialVcId });
-    }
     const rotationSequence = documentVersion(await this.options.records.listKeys(did)).rotationSequence;
     this.audit.keyCompromised({
       requestId: context.requestId,
@@ -1015,7 +1052,7 @@ export class CustodyService implements CustodialKeys {
       rotationSequence,
       location: key.location,
       revokedHops: revokedHops.length,
-      credentialVcId,
+      credentialVcId: record.credentialVcId,
     });
     const documents = await this.republish(record);
     return { ...(await this.view(record)), revokedKid: fullKid, revokedHops, rotationSequence, documents };
@@ -1278,7 +1315,7 @@ export class CustodyService implements CustodialKeys {
     let vcId: string | undefined;
     if (pending.subjectType === 'agent') {
       try {
-        vcId = await this.issueCredential(pending, context);
+        vcId = await this.issueCredentials(pending, context);
       } catch {
         vcId = undefined;
       }
@@ -1293,7 +1330,7 @@ export class CustodyService implements CustodialKeys {
   private async markActive(record: CustodyRecordRow, context: CustodyContext, resolution: 'helix-hosted' | 'verified'): Promise<OnboardingResult> {
     // Compare-and-set first, so two requests or API instances (a manual
     // activation and the background re-check) never both activate, nor both
-    // issue an identity credential.
+    // issue the agent's attestations.
     let active = await this.options.records.transitionStatus(record.did, record.status, { status: 'active', activatedAt: this.clock(), nextRecheckAt: null });
     if (!active) {
       throw new CustodyStateInvalidError(`${record.did} was activated by another request`, { status: 'active' });
@@ -1302,12 +1339,12 @@ export class CustodyService implements CustodialKeys {
     let vcId: string | undefined = record.credentialVcId ?? undefined;
     if (record.subjectType === 'agent' && vcId === undefined) {
       try {
-        vcId = await this.issueCredential(record, context);
+        vcId = await this.issueCredentials(record, context);
       } catch (error) {
         await this.options.records.updateRecord(record.did, { status: record.status, activatedAt: null, nextRecheckAt: record.nextRecheckAt });
         throw error;
       }
-      active = await this.options.records.updateRecord(record.did, { credentialVcId: vcId });
+      if (vcId !== undefined) active = await this.options.records.updateRecord(record.did, { credentialVcId: vcId });
     }
     this.audit.activated({
       requestId: context.requestId,
@@ -1337,27 +1374,26 @@ export class CustodyService implements CustodialKeys {
   }
 
   /**
-   * Story F-1's credentials for the agent: the identity credential (its id is
-   * the record's `credentialVcId`) and one capability attestation per scope.
-   * `maxDelegationDepth` and `requestedDomains` stay on the custody record.
+   * The agent's credentials: one capability attestation per scope, signed by
+   * its controller, each carrying its delegation depth limit. No identity
+   * credential (Harish, 2026-11-30). Resolves to the first attestation's id,
+   * which the record keeps as `credentialVcId` to mark that they were
+   * issued, or undefined for an agent with no scopes.
    */
-  private async issueCredential(record: CustodyRecordRow, context: CustodyContext): Promise<string> {
-    const credentials = this.options.credentials;
-    const identity = await credentials.issueIdentity(
-      { agentDid: record.did, name: record.name ?? record.did, ownerDid: record.ownerDid ?? credentials.issuerDid, issuerDid: this.controllerOf(record) },
+  private async issueCredentials(record: CustodyRecordRow, context: CustodyContext): Promise<string | undefined> {
+    if (!record.scopes || record.scopes.length === 0) return undefined;
+    const issued = await this.options.credentials.issueAttestations(
+      { agentDid: record.did, capabilities: record.scopes, issuerDid: this.controllerOf(record), maxDelegationDepth: record.maxDelegationDepth },
       context.requestId,
     );
-    if (record.scopes && record.scopes.length > 0) {
-      await credentials.issueAttestations({ agentDid: record.did, capabilities: record.scopes, issuerDid: this.controllerOf(record) }, context.requestId);
-    }
-    return identity.id;
+    return issued[0]?.id;
   }
 
   /**
    * The DID an agent's document names as its top-level `controller`: its
    * account's DID where accounts control agents, else the Helix issuer. The
-   * same DID issues the agent's identity credential, so a verifier accepts
-   * the list behind the agent's card. Services and owners have none.
+   * same DID signs the agent's capability attestations and its status list,
+   * so a verifier accepts that list. Services and owners have none.
    */
   private controllerOf(record: Pick<CustodyRecordRow, 'subjectType' | 'ownerDid'>): string | undefined {
     if (record.subjectType !== 'agent') return undefined;
@@ -1401,8 +1437,6 @@ export class CustodyService implements CustodialKeys {
       publicKeyJwk: current!.publicKeyJwk,
       didDocument: urls.didDocument,
       ...(fromCredentials?.capabilities === undefined ? {} : { capabilities: fromCredentials.capabilities }),
-      ...(fromCredentials?.responsibleParty === undefined ? {} : { responsibleParty: fromCredentials.responsibleParty }),
-      ...(fromCredentials?.revocation === undefined ? {} : { revocation: fromCredentials.revocation }),
     });
     return { didDocument: document, card, didDocumentUrl: urls.didDocument, cardUrl: urls.card };
   }
