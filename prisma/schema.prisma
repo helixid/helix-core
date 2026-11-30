@@ -410,8 +410,8 @@ model UserKey {
   @@map("user_keys")
 }
 
-// No longer written or read (2026-11-28): a consent is the one grant the user signed, nothing more.
-// The table stays until a later migration drops it.
+// Consents approved before 2026-11-28. Nothing new is written here: a consent is the one grant the user
+// signed, and its request row says what became of it. The table and its rows stay.
 model UserConsent {
   id                 String    @id
   requestId          String

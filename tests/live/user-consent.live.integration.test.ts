@@ -77,7 +77,7 @@ describe.skipIf(process.env['LIVE_DID_METHOD'] !== 'web')('User consent (L3-H) l
     const approve = await fetch(`${api.baseUrl}/consent/${created.body.id}/approve`, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded', cookie },
-      body: new URLSearchParams({ pageToken: field('pageToken'), grantDigest: field('grantDigest'), duration: '1h' }).toString(),
+      body: new URLSearchParams({ pageToken: field('pageToken'), grantDigest: field('grantDigest'), duration: '1h', scope: 'read:orders' }).toString(),
     });
     expect(approve.status, await approve.clone().text()).toBe(200);
 

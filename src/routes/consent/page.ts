@@ -40,6 +40,7 @@ const STYLE = `
   header img { width: 40px; height: 40px; border-radius: 8px; }
   h1 { font-size: 20px; margin: 0; }
   ul { padding-left: 20px; }
+  ul.scopes { list-style: none; padding-left: 0; }
   code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; }
   pre { white-space: pre-wrap; background: #f6f7f9; padding: 12px; border-radius: 8px; }
   .actions { display: flex; gap: 12px; margin-top: 20px; }
@@ -59,7 +60,14 @@ function shell(title: string, body: string): string {
 export function renderConsentPage(page: ConsentPage, actionBase: string): string {
   const { request } = page;
   const logo = request.display?.logoUrl;
-  const scopes = request.grant.allowedAction.map((scope) => `<li><code>${escapeHtml(scope)}</code></li>`).join('');
+  // Ticked to start with; the user unticks what the agent should not get. They belong to the Allow form.
+  const scopes = request.grant.allowedAction
+    .map(
+      (scope) =>
+        `<li><label class="choice"><input type="checkbox" name="scope" value="${escapeHtml(scope)}" form="consent-approve-form" checked data-testid="consent-scope-${escapeHtml(scope)}"> ` +
+        `<code>${escapeHtml(scope)}</code></label></li>`,
+    )
+    .join('');
   // `form` ties each button to its own form, so the two sit side by side while the choices belong to Allow only.
   const form = (path: string, extra: string): string =>
     `<form method="post" id="consent-${path}-form" action="${escapeHtml(`${actionBase}/${path}`)}">` +
@@ -78,12 +86,12 @@ export function renderConsentPage(page: ConsentPage, actionBase: string): string
     `${page.serviceName}: allow ${page.agentName}?`,
     `<header>${logo === undefined ? '' : `<img src="${escapeHtml(logo)}" alt="">`}<h1 data-testid="consent-title">${escapeHtml(page.serviceName)}</h1></header>` +
       `<p><strong data-testid="consent-agent">${escapeHtml(page.agentName)}</strong> asks to act for you at <strong>${escapeHtml(page.serviceName)}</strong> with:</p>` +
-      `<ul data-testid="consent-scopes">${scopes}</ul>` +
-      `<p>${escapeHtml(page.serviceName)} asks for this until <strong data-testid="consent-window">${escapeHtml(request.grant.validUntil)}</strong> at the latest. ` +
-      `You choose how long; when that time ends you are asked again. You can withdraw it at ${escapeHtml(page.serviceName)} at any time.</p>` +
-      `<details><summary class="muted">The exact grant you sign</summary><pre data-testid="consent-grant">${escapeHtml(JSON.stringify(request.grant, null, 2))}</pre>` +
+      `<ul class="scopes" data-testid="consent-scopes">${scopes}</ul>` +
+      `<p>Untick anything you do not want to allow. ${escapeHtml(page.serviceName)} asks for this until <strong data-testid="consent-window">${escapeHtml(request.grant.validUntil)}</strong> at the latest. ` +
+      `You choose how long; when that time ends you are asked again. You can withdraw it at any time, at ${escapeHtml(page.serviceName)} or by telling ${escapeHtml(page.agentName)}.</p>` +
+      `<details><summary class="muted">What ${escapeHtml(page.serviceName)} asks for, in full</summary><pre data-testid="consent-grant">${escapeHtml(JSON.stringify(request.grant, null, 2))}</pre>` +
       `<p class="muted">Agent <code>${escapeHtml(request.agentDid)}</code><br>Service <code>${escapeHtml(request.serviceDid)}</code><br>Digest <code>${escapeHtml(request.grantDigest)}</code></p></details>` +
-      `<p class="muted">Approving signs this grant with a key Helix keeps for you at this service only; the service itself cannot sign for you.</p>` +
+      `<p class="muted">Allowing signs a grant for what you left ticked, for as long as you chose, with a key Helix keeps for you at this service only; the service itself cannot sign for you.</p>` +
       form('approve', `<input type="hidden" name="grantDigest" value="${escapeHtml(request.grantDigest)}"><fieldset data-testid="consent-durations"><legend>Allow for</legend>${durations}</fieldset>`) +
       form('deny', '') +
       `<div class="actions">${button('approve', 'Allow', 'approve')}${button('deny', 'Decline', 'deny')}</div>`,

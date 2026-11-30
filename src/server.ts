@@ -66,7 +66,7 @@ import custodyRoutes from './routes/custody/index.js';
 import { ConsentRepository } from './repositories/consent.repository.js';
 import { UserKeyService, userKeyGrantsFrom } from './services/consent/user-key.service.js';
 import { ConsentService } from './services/consent/consent.service.js';
-import { consentAgentScopes, consentServiceDirectory } from './services/consent/directory.js';
+import { consentAgentName, consentAgentScopes, consentServiceDirectory } from './services/consent/directory.js';
 import { actsOnUserConsent } from './services/consent/acts-on-user-consent.js';
 import consentRoutes from './routes/consent/index.js';
 
@@ -277,6 +277,7 @@ const consentService = new ConsentService({
   apiBaseUrl: config.API_BASE_URL,
   serviceOf: consentServiceDirectory({ services: serviceRepository, custody: custodyService }),
   agentScopesOf: consentAgentScopes(serviceProviderService),
+  agentNameOf: consentAgentName(vcService),
   audit: auditTrail,
   requestTtlSeconds: config.CONSENT_REQUEST_TTL_SECONDS,
   maxWindowSeconds: config.CONSENT_MAX_WINDOW_SECONDS,

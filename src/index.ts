@@ -179,7 +179,7 @@ export { default as serviceProviderRoutes } from './routes/service-provider/inde
 export type { ServiceProviderAction, ServiceProviderRouteOptions } from './routes/service-provider/index.js';
 // KYA-OS story L3-H: the root delegation signed by the user's did:key at consent.
 export { default as consentRoutes, readCookie, type ConsentRouteOptions } from './routes/consent/index.js';
-export { ConsentService, readUnsignedGrant, CONSENT_PAGE_COOKIE, CONSENT_WITHDRAWN_REASON, DEFAULT_CONSENT_REQUEST_TTL_SECONDS, DEFAULT_MAX_CONSENT_WINDOW_SECONDS } from './services/consent/consent.service.js';
+export { ConsentService, readUnsignedGrant, chosenScopes, CONSENT_PAGE_COOKIE, CONSENT_WITHDRAWN_REASON, DEFAULT_CONSENT_REQUEST_TTL_SECONDS, DEFAULT_MAX_CONSENT_WINDOW_SECONDS } from './services/consent/consent.service.js';
 export type {
   ApprovedConsent,
   ConsentPage,
@@ -204,7 +204,7 @@ export {
   verifySignedRequest,
 } from './services/consent/signed-request.js';
 export type { JtiStore, SignedRequestClaims, SignedRequestOptions } from './services/consent/signed-request.js';
-export { consentServiceDirectory, consentAgentScopes } from './services/consent/directory.js';
+export { consentServiceDirectory, consentAgentScopes, consentAgentName } from './services/consent/directory.js';
 export { actsOnUserConsent } from './services/consent/acts-on-user-consent.js';
 export type { ActsOnUserConsentDeps } from './services/consent/acts-on-user-consent.js';
 export type { ServiceDirectorySources } from './services/consent/directory.js';

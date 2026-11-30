@@ -62,6 +62,7 @@ import {
   type StatusListCredential,
 } from '../../core/index.js';
 import { randomUUID } from 'node:crypto';
+import type { AuthorizationEvidence } from '../../core/index.js';
 import { CUSTODIAL_SIGNING_SUBJECTS, type CustodialKeys } from '../custody/custodial-keys.js';
 import { credentialRevoked, recordAudit, revocationSignalFailed, statusListPublished } from '../revocation/audit.js';
 import type { ICache } from '../../cache/ICache.js';
@@ -346,6 +347,9 @@ export interface RevokeContext {
   cascadeFrom?: string | undefined;
   /** Why the credential asked for is revoked, for its audit event. */
   reason?: string | undefined;
+  /** What that credential allowed and whom it concerned, for its audit event (a withdrawn consent). */
+  authorization?: AuthorizationEvidence | undefined;
+  responsibleParty?: string | undefined;
 }
 
 /**
@@ -435,7 +439,7 @@ export class StatusListService {
     }
     for (const [position, record] of records.entries()) {
       const cascadeFrom = context.cascadeFrom ?? (position > 0 ? vcIds[0] : undefined);
-      recordAudit(this.#audit, credentialRevoked({ requestId: context.requestId, vcId: record.vcId, subjectDid: record.subjectDid, revoker: context.revoker, cascadeFrom, reason: context.reason }));
+      recordAudit(this.#audit, credentialRevoked({ requestId: context.requestId, vcId: record.vcId, subjectDid: record.subjectDid, revoker: context.revoker, cascadeFrom, reason: context.reason, authorization: context.authorization, responsibleParty: context.responsibleParty }));
     }
     for (const record of records) {
       try {

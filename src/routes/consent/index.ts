@@ -18,18 +18,20 @@
  *   resultUrl, expiresAt, status}`.
  * - `GET /v1/consent/requests/:id`: `{id, status, expiresAt, consentId?,
  *   hop?}`; the grant the user signed once approved (`consentId` is its id).
- * - `POST /v1/consent/grants` `{request}`: the agent's signed lookup (typ
- *   `helix-consent-lookup+jwt`, naming a `requestId`, or `serviceDid` and
- *   `serviceUserId`); 200 `{grants}`: the live grants that user gave it.
- * - `POST /v1/consent/withdrawals` `{request}`: the service's signed
- *   withdrawal (typ `helix-consent-withdrawal+jwt`); 200 `{consentId,
- *   userDid, revoked}`.
+ * - `POST /v1/consent/grants` `{request}`: a signed lookup (typ
+ *   `helix-consent-lookup+jwt`); 200 `{grants}`, live grants only. An agent
+ *   reads grants given to it (naming a `requestId`, `serviceDid` and
+ *   `serviceUserId`, or nothing for all of them); a service reads the grants
+ *   its user `serviceUserId` gave at it.
+ * - `POST /v1/consent/withdrawals` `{request}`: a withdrawal signed by the
+ *   service, or by the agent the grant was given to (typ
+ *   `helix-consent-withdrawal+jwt`); 200 `{consentId, userDid, revoked}`.
  * - `POST /v1/consent/keys/shred` (admin key): runs the
  *   `shredExpiredUserKeys` job now; 200 `{shredded}`.
  * - `GET /consent/:id`: the consent page (HTML), which sets the page session.
  * - `POST /consent/:id/approve` and `/deny` (form posts from that page only:
  *   the page-session cookie and form token must match; `approve` also names
- *   how long, `duration`). Nothing else can make Helix sign as a user.
+ *   how long, `duration`, and each scope left ticked, `scope`). Nothing else can make Helix sign as a user.
  */
 
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
@@ -85,7 +87,13 @@ const consentRoutes: FastifyPluginAsync<ConsentRouteOptions> = async (fastify, o
 
   // The page posts application/x-www-form-urlencoded; parsed here only (this plugin's scope).
   fastify.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string', bodyLimit: 8192 }, (_request, body, done) => {
-    done(null, Object.fromEntries(new URLSearchParams(String(body))));
+    // A field sent more than once (the ticked scopes) is kept as a list.
+    const form: Record<string, string | string[]> = {};
+    for (const [name, value] of new URLSearchParams(String(body))) {
+      const seen = form[name];
+      form[name] = seen === undefined ? value : [...(Array.isArray(seen) ? seen : [seen]), value];
+    }
+    done(null, form);
   });
 
   fastify.post('/v1/consent/requests', { schema: { body: SIGNED_BODY } }, async (request, reply) => {
@@ -122,11 +130,14 @@ const consentRoutes: FastifyPluginAsync<ConsentRouteOptions> = async (fastify, o
     if (error instanceof HelixError) return outcome(reply, error.httpStatus, 'Consent not given', error.message, `consent-error-${error.code}`);
     throw error;
   };
-  const sessionOf = (request: FastifyRequest): { cookieToken: unknown; formToken: unknown; grantDigest: unknown; duration: unknown } => {
+  const sessionOf = (request: FastifyRequest): { cookieToken: unknown; formToken: unknown; grantDigest: unknown; duration: unknown; scopes: unknown } => {
     // Only the page's own form post carries a click; any other body carries no form token.
     const isForm = String(request.headers['content-type'] ?? '').startsWith('application/x-www-form-urlencoded');
     const form = (isForm ? (request.body ?? {}) : {}) as Record<string, unknown>;
-    return { cookieToken: readCookie(request.headers.cookie, CONSENT_PAGE_COOKIE), formToken: form['pageToken'], grantDigest: form['grantDigest'], duration: form['duration'] };
+    return { cookieToken: readCookie(request.headers.cookie, CONSENT_PAGE_COOKIE), formToken: form['pageToken'], grantDigest: form['grantDigest'], duration: form['duration'],
+      // What the user left ticked; none ticked sends no field at all, which is not "all of them".
+      scopes: form['scope'] ?? [],
+    };
   };
   const back = (reply: FastifyReply, returnUrl: string | null, id: string, result: 'approved' | 'denied'): FastifyReply | undefined => {
     if (returnUrl === null) return undefined;

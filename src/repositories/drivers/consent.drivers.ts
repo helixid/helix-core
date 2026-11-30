@@ -25,7 +25,7 @@ export interface ConsentStorageDriver {
   findRequest(id: string): Promise<ConsentRequestRow | null>;
   transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null>;
   hasRequestForAgent(agentDid: string): Promise<boolean>;
-  deleteRequestsExpiredBefore(before: Date): Promise<number>;
+  expireRequests(now: Date): Promise<number>;
   createUserKey(row: NewUserKey): Promise<UserKeyRow>;
   findUserKey(did: string): Promise<UserKeyRow | null>;
   findLiveUserKey(serviceDid: string, serviceUserRef: string): Promise<UserKeyRow | null>;
@@ -72,10 +72,10 @@ export class InMemoryConsentStorageDriver implements ConsentStorageDriver {
     return [...this.requests.values()].some((row) => row.agentDid === agentDid);
   }
 
-  async deleteRequestsExpiredBefore(before: Date): Promise<number> {
-    const gone = [...this.requests.values()].filter((row) => row.expiresAt.getTime() < before.getTime());
-    for (const row of gone) this.requests.delete(row.id);
-    return gone.length;
+  async expireRequests(now: Date): Promise<number> {
+    const late = [...this.requests.values()].filter((row) => row.status === 'pending' && row.expiresAt.getTime() <= now.getTime());
+    for (const row of late) this.requests.set(row.id, { ...row, status: 'expired', pageTokenHash: null });
+    return late.length;
   }
 
   async createUserKey(row: NewUserKey): Promise<UserKeyRow> {
@@ -119,7 +119,6 @@ interface Delegate {
   findMany(args: unknown): Promise<unknown[]>;
   update(args: unknown): Promise<unknown>;
   updateMany(args: unknown): Promise<{ count: number }>;
-  deleteMany(args: unknown): Promise<{ count: number }>;
 }
 
 interface ConsentPrisma {
@@ -165,8 +164,8 @@ export class PrismaConsentStorageDriver implements ConsentStorageDriver {
     return (await this.db.consentRequest.findFirst({ where: { agentDid }, select: { id: true } })) !== null;
   }
 
-  async deleteRequestsExpiredBefore(before: Date): Promise<number> {
-    return (await this.db.consentRequest.deleteMany({ where: { expiresAt: { lt: before } } })).count;
+  async expireRequests(now: Date): Promise<number> {
+    return (await this.db.consentRequest.updateMany({ where: { status: 'pending', expiresAt: { lte: now } }, data: { status: 'expired', pageTokenHash: null } })).count;
   }
 
   async createUserKey(row: NewUserKey): Promise<UserKeyRow> {
@@ -225,6 +224,27 @@ CREATE TABLE IF NOT EXISTS user_keys (
   shredded_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_user_keys_pair ON user_keys(service_did, service_user_ref);
+-- Consents approved by earlier versions; kept, and nothing new is written to it.
+CREATE TABLE IF NOT EXISTS user_consents (
+  id TEXT PRIMARY KEY,
+  request_id TEXT NOT NULL,
+  user_did TEXT NOT NULL,
+  service_did TEXT NOT NULL,
+  service_user_ref TEXT NOT NULL,
+  agent_did TEXT NOT NULL,
+  invocation_target TEXT NOT NULL,
+  allowed_action TEXT NOT NULL,
+  caveats TEXT,
+  window_until TEXT NOT NULL,
+  hop_lifetime_seconds INTEGER,
+  consent_type TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  withdrawn_at TEXT,
+  latest_hop_id TEXT NOT NULL,
+  last_hop_until TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_user_consents_user ON user_consents(user_did);
+CREATE INDEX IF NOT EXISTS idx_user_consents_pair ON user_consents(service_did, service_user_ref);
 `;
 
 type SqliteRow = Record<string, string | number | null>;
@@ -320,8 +340,10 @@ export class SqliteConsentStorageDriver implements ConsentStorageDriver {
     return this.sqlite.query(`SELECT 1 FROM consent_requests WHERE agent_did = ${sqliteLiteral(agentDid)} LIMIT 1`).length > 0;
   }
 
-  async deleteRequestsExpiredBefore(before: Date): Promise<number> {
-    return this.sqlite.run(`DELETE FROM consent_requests WHERE expires_at < ${sqliteLiteral(before)}`).changes;
+  async expireRequests(now: Date): Promise<number> {
+    return this.sqlite.run(
+      `UPDATE consent_requests SET status = 'expired', page_token_hash = NULL WHERE status = 'pending' AND expires_at <= ${sqliteLiteral(now)}`,
+    ).changes;
   }
 
   async createUserKey(row: NewUserKey): Promise<UserKeyRow> {

@@ -17,7 +17,7 @@
  * endpoints or exception text.
  */
 
-import { delegationReference, publicDid, type AuditEventInput, type AuditTrail, type PartyRef } from '../../core/index.js';
+import { delegationReference, publicDid, type AuditEventInput, type AuditTrail, type AuthorizationEvidence, type PartyRef } from '../../core/index.js';
 
 const DID_PATTERN = /^did:[^\r\n]+$/;
 
@@ -62,6 +62,10 @@ export interface CredentialRevokedInput {
   cascadeFrom?: string | undefined;
   /** Why the credential asked for was revoked, when the caller says (`consent_withdrawn`). */
   reason?: string | undefined;
+  /** What the revoked credential allowed, when the caller says (a withdrawn consent: the grant and its scopes). */
+  authorization?: AuthorizationEvidence | undefined;
+  /** The party the revoked credential concerned, when the caller says (a withdrawn consent: the service). */
+  responsibleParty?: string | undefined;
 }
 
 /**
@@ -72,6 +76,7 @@ export interface CredentialRevokedInput {
 export function credentialRevoked(input: CredentialRevokedInput): AuditEventInput {
   const actor = didRef(input.revoker);
   const resource = didRef(input.subjectDid);
+  const party = didRef(input.responsibleParty);
   const cascade = input.cascadeFrom !== undefined;
   return {
     eventType: cascade ? 'delegation.cascade_revoked' : 'delegation.revoked',
@@ -81,6 +86,9 @@ export function credentialRevoked(input: CredentialRevokedInput): AuditEventInpu
     ...(actor !== undefined ? { actor } : {}),
     ...(resource !== undefined ? { resource } : {}),
     ...(cascade ? { reason: { code: 'ancestor_revoked' } } : input.reason === undefined ? {} : { reason: { code: input.reason } }),
+    // What the caller says about the credential asked for; a descendant revoked with it carries only its own reference.
+    ...(cascade || input.authorization === undefined ? {} : { authorization: input.authorization }),
+    ...(cascade || party === undefined ? {} : { responsibleParty: party }),
     details: {
       family: 'delegation',
       phase: cascade ? 'cascade_revoked' : 'revoked',

@@ -9,13 +9,13 @@
 // - `user_keys`: one pairwise did:key per (service, service user) per consent
 //   cycle. The private half is in the KeyStore (stories rule 8), never here;
 //   this row keeps the DID string, which outlives the key (crypto-shredding).
-// - `consent_requests`: the unsigned grant a service submitted, while the
-//   user decides on the consent page and a short while after (so the agent
-//   can read the answer); then the row is deleted.
+// - `consent_requests`: the unsigned grant a service submitted, and what
+//   became of it: pending, approved (it then names the grant the user
+//   signed), denied or expired. A row is never deleted.
 //
-// Nothing else is kept about a consent: the grant the user signed is a
-// credential like any other. The `user_consents` table of earlier versions is
-// no longer written or read.
+// The grant the user signed is a credential like any other. The
+// `user_consents` table of earlier versions stays, and nothing new is
+// written to it.
 //
 // The service's user id is never stored: only `serviceUserRef`, a SHA-256 of
 // (service DID, service user id). Same (prisma?, sqlite?) driver pattern as
@@ -26,7 +26,8 @@ import type { SqliteStore } from '../storage/sqlite.js';
 import type { StorageDriverKind } from '../storage/driver-registry.js';
 import { createConsentStorageDriver, type ConsentStorageDriver } from './drivers/consent.drivers.js';
 
-export const CONSENT_REQUEST_STATUSES = ['pending', 'approved', 'denied'] as const;
+/** `denied` is a decline by the user; `expired` a request nobody answered in time. A request row is never deleted. */
+export const CONSENT_REQUEST_STATUSES = ['pending', 'approved', 'denied', 'expired'] as const;
 export type ConsentRequestStatus = (typeof CONSENT_REQUEST_STATUSES)[number];
 
 /** The root DelegationCredential a service submits, unsigned: SPEC.md §6.10 members a service can fill. */
@@ -111,14 +112,14 @@ export class ConsentRepository {
     return this.driver.transitionRequest(id, from, patch);
   }
 
-  /** Whether a consent request still kept names `agentDid` (its card then leaves `responsibleParty` out). */
+  /** Whether any consent request ever named `agentDid` (its card then leaves `responsibleParty` out). */
   hasRequestForAgent(agentDid: string): Promise<boolean> {
     return this.driver.hasRequestForAgent(agentDid);
   }
 
-  /** Deletes every request whose `expiresAt` is before `before`, whatever its status; the number deleted. */
-  deleteRequestsExpiredBefore(before: Date): Promise<number> {
-    return this.driver.deleteRequestsExpiredBefore(before);
+  /** Marks `expired` every request still `pending` whose `expiresAt` is at or before `now`; the number marked. */
+  expireRequests(now: Date): Promise<number> {
+    return this.driver.expireRequests(now);
   }
 
   createUserKey(row: NewUserKey): Promise<UserKeyRow> {

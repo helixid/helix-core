@@ -3,7 +3,7 @@
 // scopes an agent onboarded here is attested for.
 import { describe, expect, it } from 'vitest';
 import { AgentActiveCredentialNotFoundError, DelegateeNotAnAgentError, HelixError } from '../../../../src/core/index.js';
-import { consentAgentScopes, consentServiceDirectory } from '../../../../src/services/consent/directory.js';
+import { consentAgentName, consentAgentScopes, consentServiceDirectory } from '../../../../src/services/consent/directory.js';
 import { MemoryJtiStore } from '../../../../src/services/consent/signed-request.js';
 
 describe('consentServiceDirectory', () => {
@@ -57,5 +57,19 @@ describe('MemoryJtiStore', () => {
     now = 2001;
     expect(store.claim('a', 3000)).toBe(true);
     expect(new MemoryJtiStore().claim('b', Date.now() + 1000)).toBe(true);
+  });
+});
+
+describe('consentAgentName', () => {
+  it("reads the name on the agent's active identity credential, else nothing", async () => {
+    const base = { subjectDid: 'did:a', scopes: [], issuedAt: '2026-11-01T00:00:00.000Z', expiresAt: null };
+    const summaries = [
+      { ...base, vcId: 'vc:grant', vcType: 'DelegationCredential', agentName: 'Not this', status: 'active' as const, parentVcId: 'vc:root' },
+      { ...base, vcId: 'vc:old', vcType: 'AgentIdentityCredential', agentName: 'Old name', status: 'revoked' as const },
+      { ...base, vcId: 'vc:id', vcType: 'AgentIdentityCredential', agentName: 'Travel Planner Agent', status: 'active' as const },
+    ];
+    const nameOf = consentAgentName({ listVCs: async ({ subjectDid }) => summaries.filter((s) => s.subjectDid === subjectDid) });
+    expect(await nameOf('did:a')).toBe('Travel Planner Agent');
+    expect(await nameOf('did:unknown')).toBeUndefined();
   });
 });

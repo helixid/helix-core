@@ -41,3 +41,28 @@ act for.
   `issuerType` (`user` or `agent`), the link schema knows both, and every
   link Helix signs carries them: a consent grant is `user`, a link under
   another is `agent`, and a reissue keeps what the link said.
+
+After Harish's answers of 29 Nov:
+
+- **Nothing is deleted.** A consent request row stays for good; its status
+  is `pending`, `approved`, `denied` or `expired` (`expireRequests` marks the
+  ones nobody answered). `deleteRequestsExpiredBefore` is gone again. The
+  `user_consents` table stays, and nothing new is written to it.
+- **The user can untick scopes.** The consent page shows each scope asked
+  for as a ticked box; the grant is signed for what was left ticked
+  (`chosenScopes`; none ticked is `CONSENT_SCOPES_INVALID`). The page names
+  the agent by its registered name (`agentNameOf`, `consentAgentName`).
+- **Who may withdraw.** The service, the agent the grant was given to (a
+  signed withdrawal on the user's word), and a host on behalf of the account
+  that owns that agent (`agentOfConsent`, `withdrawConsentById`).
+- **Listing.** `POST /v1/consent/grants` also answers a service (the grants
+  its user gave at it, to any agent or one) and an agent naming no user
+  (every live grant given to it). `CredentialService.grantsGivenTo`.
+- **Audit.** A decline names the agent (actor), the service (resource) and
+  the scopes (`authorization.scopeId`). A withdrawal is the grant's
+  `delegation.revoked` event with reason `consent_withdrawn`, the service as
+  `responsibleParty` and the grant and its scopes in `authorization`
+  (`RevocationNote`). The event list is unchanged.
+- **Status entries.** `POST /v1/status-list/entries` takes `{request}`, a
+  JWS the issuer signs (`STATUS_ENTRY_REQUEST_TYP`), for an agent of this
+  deployment to claim an entry on its own list.

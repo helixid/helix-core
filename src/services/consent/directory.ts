@@ -19,6 +19,8 @@
  */
 
 import { HelixError } from '../../core/index.js';
+import { IDENTITY_CREDENTIAL_TYPE } from '../../core/credentials/types.js';
+import type { VCSummary } from '../vc/vc.service.js';
 import type { ConsentServiceInfo } from './consent.service.js';
 
 export interface ServiceDirectorySources {
@@ -45,6 +47,24 @@ export function consentServiceDirectory(sources: ServiceDirectorySources): (serv
  * deployment did not onboard (the verifier still intersects), none for one
  * whose identity is no longer active.
  */
+/**
+ * `agentNameOf` for ConsentService: the name on the agent's active identity
+ * credential (the one this deployment issued at onboarding), so the consent
+ * page names the agent instead of showing its DID when the service sends no
+ * display name. Undefined for an agent with none.
+ */
+export function consentAgentName(
+  vcs: { listVCs(filters: { subjectDid: string }): Promise<VCSummary[]> },
+): (agentDid: string) => Promise<string | undefined> {
+  return async (agentDid) => {
+    const summaries = await vcs.listVCs({ subjectDid: agentDid });
+    const identity = summaries.find(
+      (summary) => summary.vcType === IDENTITY_CREDENTIAL_TYPE && summary.status === 'active' && !summary.parentVcId && summary.agentName,
+    );
+    return identity?.agentName;
+  };
+}
+
 export function consentAgentScopes(
   scopes: { getAgentScopes(agentDid: string): Promise<{ scopes: string[] }> },
 ): (agentDid: string) => Promise<readonly string[] | undefined> {

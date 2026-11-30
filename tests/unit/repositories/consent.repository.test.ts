@@ -20,7 +20,13 @@ type Row = Record<string, unknown>;
 function delegate(key: string) {
   const rows = new Map<string, Row>();
   let tick = 0;
-  const matches = (row: Row, where: Row): boolean => Object.entries(where).every(([field, value]) => (value === null ? row[field] === null || row[field] === undefined : row[field] === value));
+  const matches = (row: Row, where: Row): boolean =>
+    Object.entries(where).every(([field, value]) => {
+      if (value === null) return row[field] === null || row[field] === undefined;
+      // `{ lte: <Date> }`: at or before.
+      if (typeof value === 'object' && !(value instanceof Date)) return (row[field] as Date).getTime() <= (value as { lte: Date }).lte.getTime();
+      return row[field] === value;
+    });
   const ordered = (orderBy?: { createdAt: 'asc' | 'desc' }): Row[] => {
     const all = [...rows.values()].sort((a, b) => (a['createdAt'] as Date).getTime() - (b['createdAt'] as Date).getTime());
     return orderBy?.createdAt === 'desc' ? all.reverse() : all;
@@ -50,11 +56,6 @@ function delegate(key: string) {
       if (!row) throw new Error('record not found');
       Object.assign(row, defined(data));
       return { ...row };
-    },
-    async deleteMany({ where }: { where: { expiresAt: { lt: Date } } }) {
-      const gone = [...rows.values()].filter((row) => (row['expiresAt'] as Date).getTime() < where.expiresAt.lt.getTime());
-      for (const row of gone) rows.delete(row[key] as string);
-      return { count: gone.length };
     },
     async updateMany({ where, data }: { where: Row; data: Row }) {
       let count = 0;
@@ -120,20 +121,21 @@ describe.each(backends)('consent repository (%s)', (_name, make) => {
     expect(await repo.hasRequestForAgent('did:web:a:agents:9')).toBe(false);
   });
 
-  it('deletes the requests that expired before a time, whatever their status', async () => {
+  it('marks expired the requests nobody answered in time, and deletes none', async () => {
     const repo = make();
     await repo.createRequest(request('old', { expiresAt: new Date('2026-12-01T00:00:00Z') }));
-    await repo.createRequest(request('older', { expiresAt: new Date('2026-11-30T00:00:00Z') }));
+    await repo.createRequest(request('answered', { expiresAt: new Date('2026-11-30T00:00:00Z') }));
     await repo.createRequest(request('recent', { expiresAt: new Date('2026-12-01T00:10:00Z'), agentDid: 'did:web:a:agents:2' }));
-    await repo.transitionRequest('older', 'pending', { status: 'approved', consentId: 'urn:zcap:1' });
-    expect(await repo.deleteRequestsExpiredBefore(new Date('2026-11-29T00:00:00Z'))).toBe(0);
-    // Strictly before: a request that expires at that very moment stays.
-    expect(await repo.deleteRequestsExpiredBefore(new Date('2026-12-01T00:00:00Z'))).toBe(1);
-    expect(await repo.findRequest('older')).toBeNull();
-    expect(await repo.deleteRequestsExpiredBefore(new Date('2026-12-01T00:05:00Z'))).toBe(1);
-    expect(await repo.findRequest('old')).toBeNull();
-    expect(await repo.findRequest('recent')).not.toBeNull();
-    expect(await repo.hasRequestForAgent('did:web:a:agents:1')).toBe(false);
+    await repo.transitionRequest('old', 'pending', { pageTokenHash: 'h' });
+    await repo.transitionRequest('answered', 'pending', { status: 'approved', consentId: 'urn:zcap:1' });
+    expect(await repo.expireRequests(new Date('2026-11-29T00:00:00Z'))).toBe(0);
+    // At that very moment a request has expired; one already answered keeps its answer.
+    expect(await repo.expireRequests(new Date('2026-12-01T00:00:00Z'))).toBe(1);
+    expect(await repo.findRequest('old')).toMatchObject({ status: 'expired', pageTokenHash: null });
+    expect(await repo.findRequest('answered')).toMatchObject({ status: 'approved', consentId: 'urn:zcap:1' });
+    expect(await repo.findRequest('recent')).toMatchObject({ status: 'pending' });
+    expect(await repo.expireRequests(new Date('2026-12-01T00:00:00Z'))).toBe(0);
+    expect(await repo.hasRequestForAgent('did:web:a:agents:1')).toBe(true);
   });
 
   it('keeps user keys per (service, user), newest live one first, and marks them shredded once', async () => {

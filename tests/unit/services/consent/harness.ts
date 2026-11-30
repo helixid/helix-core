@@ -51,6 +51,8 @@ export const OTHER_AGENT = keyed('7'.repeat(64), 'did:web:helix.example:agents:e
 export interface WorldOptions {
   agentScopes?: Record<string, string[] | undefined>;
   consent?: Partial<ConsentServiceOptions>;
+  /** Registered agent names, as `agentNameOf` reads them. */
+  agentNames?: Record<string, string> | undefined;
 }
 
 export function consentWorld(options: WorldOptions = {}) {
@@ -98,6 +100,7 @@ export function consentWorld(options: WorldOptions = {}) {
     apiBaseUrl: API,
     serviceOf: async (did) => known[did],
     agentScopesOf: async (did) => options.agentScopes?.[did],
+    agentNameOf: async (did) => options.agentNames?.[did],
     audit,
     clock,
     ...options.consent,
@@ -125,10 +128,10 @@ export function consentWorld(options: WorldOptions = {}) {
     signed(body, signer, CONSENT_WITHDRAWAL_TYP, 'withdrawals');
 
   /** Request, page, click: the approved consent, for the whole time the service asks unless `duration` says less. */
-  const consentTo = async (body: Record<string, unknown> = {}, signer: Signer = SERVICE.signer, duration = 'window') => {
+  const consentTo = async (body: Record<string, unknown> = {}, signer: Signer = SERVICE.signer, duration = 'window', scopes?: string[]) => {
     const created = await consent.createRequest(await requestJws(body, signer), 'req-create');
     const page = await consent.openPage(created.id);
-    const approved = await consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration }, 'req-approve');
+    const approved = await consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration, ...(scopes === undefined ? {} : { scopes }) }, 'req-approve');
     return { created, page, approved };
   };
 

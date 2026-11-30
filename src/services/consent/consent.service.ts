@@ -35,17 +35,20 @@
  *    agent to carry as the first link of its chain when it retries. The
  *    grant is useless without the agent's own key, so its unguessable
  *    request id is enough to read it.
- * 5. `findGrants` (`POST /v1/consent/grants`): the agent, in a request it
- *    signs, reads back the live grants a user gave it at a service: after a
- *    restart nothing has to be kept in a file.
- * 6. `withdrawConsent` (`POST /v1/consent/withdrawals`): the service, in a
- *    request it signs, withdraws on its user's behalf; Helix revokes the
- *    grant (and every link under it) with a revocation signed under the
- *    user's key.
+ * 5. `findGrants` (`POST /v1/consent/grants`): the live grants, read back in
+ *    a request the reader signs. An agent reads the grants given to it (so
+ *    after a restart nothing has to be kept in a file); a service reads the
+ *    grants one of its users gave at it. Nobody reads anyone else's.
+ * 6. `withdrawConsent` (`POST /v1/consent/withdrawals`): the service, or the
+ *    agent the grant was given to (the user said so in chat), in a request
+ *    it signs, withdraws on the user's behalf; Helix revokes the grant (and
+ *    every link under it) with a revocation signed under the user's key. A
+ *    host may do the same for the account that owns that agent
+ *    (`withdrawConsentById`).
  *
- * Nothing is kept about a consent but the grant itself. The request row
- * lives while it is pending and a short while after, so the agent can read
- * the answer; then it is deleted.
+ * A request row is never deleted: its status says what became of it
+ * (pending, approved, denied, expired). The grant itself is a credential
+ * like any other.
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -87,7 +90,7 @@ export interface ConsentServiceInfo {
 export interface ConsentServiceOptions {
   repo: ConsentRepository;
   userKeys: UserKeyService;
-  credentials: Pick<CredentialService, 'issueUserRootHop' | 'chainOf' | 'grantsIssuedBy'>;
+  credentials: Pick<CredentialService, 'issueUserRootHop' | 'chainOf' | 'grantsIssuedBy' | 'grantsGivenTo'>;
   revocations: Pick<RevocationService, 'revoke'>;
   resolveDid: DidResolver;
   /** `<API>`: requests name `<API>/v1/consent/...` as their audience, and the page is `<API>/consent/<id>`. */
@@ -103,6 +106,8 @@ export interface ConsentServiceOptions {
   authorizeRequest?: ((input: { serviceDid: string; agentDid: string }) => Promise<void> | void) | undefined;
   /** The scopes the agent is attested for, when this deployment knows it; undefined skips the check (the verifier still intersects). */
   agentScopesOf?: ((agentDid: string) => Promise<readonly string[] | undefined>) | undefined;
+  /** The agent's registered name, for the page when the service sends none; undefined falls back to its DID. */
+  agentNameOf?: ((agentDid: string) => Promise<string | undefined>) | undefined;
   audit?: AuditTrail | undefined;
   jtis?: JtiStore | undefined;
   requestTtlSeconds?: number | undefined;
@@ -220,6 +225,22 @@ export function readUnsignedGrant(value: unknown, now: number, maxWindowSeconds:
   };
 }
 
+/** The scopes of a request or a grant as one audit reference, in the order given. */
+const scopeReference = (scopes: readonly string[]): string => scopes.join(' ');
+
+/**
+ * The scopes the user left ticked: the form's `scope` values, each one of
+ * those asked for. Undefined when none is ticked or one was never asked for.
+ * A form without the field at all (an older page) means all of them.
+ */
+export function chosenScopes(chosen: unknown, asked: readonly string[]): string[] | undefined {
+  if (chosen === undefined) return [...asked];
+  const ticked = Array.isArray(chosen) ? chosen : [chosen];
+  if (ticked.length === 0 || ticked.some((scope) => typeof scope !== 'string' || !asked.includes(scope))) return undefined;
+  // In the order asked, each once.
+  return asked.filter((scope) => ticked.includes(scope));
+}
+
 function readDisplay(value: unknown): ConsentDisplay | null {
   if (value === undefined || value === null) return null;
   if (!isRecord(value)) invalid('display must be an object');
@@ -313,8 +334,8 @@ export class ConsentService {
         throw new HelixError(ErrorCode.CONSENT_GRANT_SCOPE_NOT_ALLOWED, `the agent is not attested for: ${notHeld.join(', ')}`, 403);
       }
     }
-    // A request is kept while it is pending and one more lifetime after, for the agent to read the answer.
-    await this.#options.repo.deleteRequestsExpiredBefore(new Date(now - this.#requestTtlSeconds * 1000));
+    // Requests nobody answered in time say so; no row is ever deleted.
+    await this.#options.repo.expireRequests(new Date(now));
     const id = randomBytes(16).toString('base64url');
     const expiresAt = new Date(now + this.#requestTtlSeconds * 1000);
     await this.#options.repo.createRequest({
@@ -345,8 +366,10 @@ export class ConsentService {
   async #pending(id: string): Promise<ConsentRequestRow> {
     const request = await this.#options.repo.findRequest(id);
     if (!request) throw new HelixError(ErrorCode.CONSENT_REQUEST_NOT_FOUND, 'Consent request not found', 404);
-    if (request.status !== 'pending' || request.expiresAt.getTime() <= this.#clock()) {
-      throw new HelixError(ErrorCode.CONSENT_REQUEST_CLOSED, `This consent request is ${request.status === 'pending' ? 'expired' : request.status}`, 410);
+    const late = request.status === 'pending' && request.expiresAt.getTime() <= this.#clock();
+    if (late) await this.#options.repo.transitionRequest(id, 'pending', { status: 'expired', pageTokenHash: null });
+    if (late || request.status !== 'pending') {
+      throw new HelixError(ErrorCode.CONSENT_REQUEST_CLOSED, `This consent request is ${late ? 'expired' : request.status}`, 410);
     }
     return request;
   }
@@ -361,7 +384,7 @@ export class ConsentService {
       request: opened,
       pageToken,
       serviceName: request.display?.serviceName ?? (await this.#options.serviceOf(request.serviceDid))?.name ?? request.serviceDid,
-      agentName: request.display?.agentName ?? request.agentDid,
+      agentName: request.display?.agentName ?? (await this.#options.agentNameOf?.(request.agentDid)) ?? request.agentDid,
       durations: consentDurationChoices(this.#clock(), request.windowUntil.getTime()),
     };
   }
@@ -382,12 +405,12 @@ export class ConsentService {
   }
 
   /** Signs the grant with the user's key of this cycle, starting a new cycle if the job shredded the key meanwhile. */
-  async #signGrant(request: ConsentRequestRow, validUntil: number, requestId: string): Promise<SignedDelegationHop> {
+  async #signGrant(request: ConsentRequestRow, allowedAction: readonly string[], validUntil: number, requestId: string): Promise<SignedDelegationHop> {
     const { grant } = request;
     const input = {
       invoker: grant.invoker,
       invocationTarget: grant.invocationTarget,
-      allowedAction: grant.allowedAction,
+      allowedAction,
       ...(grant.caveats === undefined ? {} : { caveats: grant.caveats as Caveat[] }),
       validUntil: new Date(validUntil).toISOString(),
     };
@@ -403,13 +426,14 @@ export class ConsentService {
 
   /**
    * `POST /consent/:id/approve`, the click: the page session and the digest
-   * of the grant the page showed must match the request as stored (and the
-   * stored grant must still hash to it), and the form names how long. Then,
-   * and only then, the user's key signs one grant valid exactly that long.
+   * of the request the page showed must match the request as stored (and the
+   * stored grant must still hash to it). The form names how long, and which
+   * of the scopes asked for the user leaves ticked. Then, and only then, the
+   * user's key signs one grant: those scopes, valid exactly that long.
    */
   async approve(
     id: string,
-    click: { cookieToken: unknown; formToken: unknown; grantDigest: unknown; duration: unknown },
+    click: { cookieToken: unknown; formToken: unknown; grantDigest: unknown; duration: unknown; scopes?: unknown },
     requestId: string,
   ): Promise<ApprovedConsent> {
     const request = await this.#clicked(id, click);
@@ -420,11 +444,15 @@ export class ConsentService {
     if (validUntil === undefined) {
       throw new HelixError(ErrorCode.CONSENT_DURATION_INVALID, 'Choose how long to allow this for; nothing was signed', 400);
     }
+    const allowedAction = chosenScopes(click.scopes, request.grant.allowedAction);
+    if (allowedAction === undefined) {
+      throw new HelixError(ErrorCode.CONSENT_SCOPES_INVALID, 'Leave at least one of the things asked for ticked, or decline; nothing was signed', 400);
+    }
     const claimed = await this.#options.repo.transitionRequest(id, 'pending', { status: 'approved', decidedAt: new Date(this.#clock()), pageTokenHash: null });
     if (!claimed) throw new HelixError(ErrorCode.CONSENT_REQUEST_CLOSED, 'This consent request is closed', 410);
     let hop: SignedDelegationHop;
     try {
-      hop = await this.#signGrant(request, validUntil, requestId);
+      hop = await this.#signGrant(request, allowedAction, validUntil, requestId);
     } catch (error) {
       await this.#options.repo.transitionRequest(id, 'approved', { status: 'pending', decidedAt: null });
       throw error;
@@ -439,7 +467,7 @@ export class ConsentService {
       actor: publicDid(hop.issuer),
       responsibleParty: publicDid(hop.issuer),
       resource: publicDid(request.serviceDid),
-      authorization: { source: 'delegation', decision: 'allowed', delegationRef: hop.id },
+      authorization: { source: 'delegation', decision: 'allowed', delegationRef: hop.id, scopeId: scopeReference(allowedAction) },
       details: { family: 'consent', phase: 'approved', consentRef: id },
     });
     return { consentId: hop.id, hop, returnUrl: request.returnUrl };
@@ -455,7 +483,10 @@ export class ConsentService {
       action: { category: 'consent', name: 'denied' },
       outcome: 'denied',
       correlationId: requestId,
+      // Whose request the user declined, at which service, and for what.
+      actor: publicDid(request.agentDid),
       resource: publicDid(request.serviceDid),
+      authorization: { source: 'delegation', decision: 'denied', scopeId: scopeReference(request.grant.allowedAction) },
       details: { family: 'consent', phase: 'denied', consentRef: id },
     });
     return { returnUrl: request.returnUrl };
@@ -465,93 +496,135 @@ export class ConsentService {
   async result(id: string): Promise<ConsentRequestResult> {
     const request = await this.#options.repo.findRequest(id);
     if (!request) throw new HelixError(ErrorCode.CONSENT_REQUEST_NOT_FOUND, 'Consent request not found', 404);
-    const expired = request.status === 'pending' && request.expiresAt.getTime() <= this.#clock();
-    const base: ConsentRequestResult = { id, status: expired ? 'expired' : request.status, expiresAt: seconds(request.expiresAt) };
+    const late = request.status === 'pending' && request.expiresAt.getTime() <= this.#clock();
+    if (late) await this.#options.repo.transitionRequest(id, 'pending', { status: 'expired', pageTokenHash: null });
+    const base: ConsentRequestResult = { id, status: late ? 'expired' : request.status, expiresAt: seconds(request.expiresAt) };
     // Approved but not signed yet (the click is still signing): pending until the grant exists.
     if (request.status !== 'approved' || request.consentId === null) return base.status === 'approved' ? { ...base, status: 'pending' } : base;
     const [hop] = await this.#options.credentials.chainOf(request.consentId);
     return { ...base, consentId: request.consentId, ...(hop === undefined ? {} : { hop }) };
   }
 
-  /** The live grants the user of (service, user ref) gave `agentDid`, newest first. */
-  async #liveGrants(serviceDid: string, serviceUserRef: string, agentDid: string): Promise<SignedDelegationHop[]> {
-    const key = await this.#options.repo.findLiveUserKey(serviceDid, serviceUserRef);
-    if (!key) return [];
+  /** `grants` that are neither revoked nor past their end, newest first. */
+  #live(grants: ReadonlyArray<{ revokedAt: string | null; credential: SignedDelegationHop }>): SignedDelegationHop[] {
     const now = this.#clock();
-    return (await this.#options.credentials.grantsIssuedBy(key.did, agentDid))
-      .filter((grant) => grant.revokedAt === null && Date.parse(grant.credential.validUntil) > now && grant.credential.credentialSubject.invocationTarget === serviceDid)
+    return grants
+      .filter((grant) => grant.revokedAt === null && Date.parse(grant.credential.validUntil) > now)
       .map((grant) => grant.credential)
       .reverse();
   }
 
+  /** The live grants the user of (service, user ref) gave, to `agentDid` when it is named; newest first. */
+  async #userGrants(serviceDid: string, serviceUserRef: string, agentDid?: string): Promise<SignedDelegationHop[]> {
+    const key = await this.#options.repo.findLiveUserKey(serviceDid, serviceUserRef);
+    if (!key) return [];
+    return this.#live(await this.#options.credentials.grantsIssuedBy(key.did, agentDid)).filter((grant) => grant.credentialSubject.invocationTarget === serviceDid);
+  }
+
   /**
-   * `POST /v1/consent/grants`: the agent (in a request it signs) reads back
-   * the grants a user gave it at a service that are still live, newest
-   * first. It names the user either by the consent request a service just
-   * handed it (`requestId`: the grants that already cover what that request
-   * asks), or by `serviceDid` and the service's own id for the user
-   * (`serviceUserId`). Only grants given to the signing agent are returned.
+   * `POST /v1/consent/grants`: live grants, newest first, in a request the
+   * reader signs. What it may read depends on who signs:
+   *
+   * - **A service** (a DID this deployment knows as one) reads the grants its
+   *   user `serviceUserId` gave at it, to any agent or to `agentDid` only.
+   * - **An agent** reads grants given to it: those a user gave it at a
+   *   service (`serviceDid` and `serviceUserId`, the service's own id for
+   *   the user), those that already cover a consent request a service just
+   *   handed it (`requestId`), or, naming nothing, all of them (at
+   *   `serviceDid` only, when it names one).
    */
   async findGrants(jws: unknown): Promise<{ grants: SignedDelegationHop[] }> {
     const claims = await this.#verify(jws, CONSENT_LOOKUP_TYP, this.audiences.grants);
-    const { requestId, serviceDid, serviceUserId } = claims;
+    const { requestId, serviceDid, serviceUserId, agentDid } = claims;
+    const userId = (): string => {
+      if (typeof serviceUserId !== 'string' || serviceUserId.length === 0 || serviceUserId.length > 256) invalid('serviceUserId must name the service user (1 to 256 characters)');
+      return serviceUserId as string;
+    };
+    if ((await this.#options.serviceOf(claims.iss)) !== undefined) {
+      // A service: its own users' grants at itself, never another service's.
+      if (requestId !== undefined || (serviceDid !== undefined && serviceDid !== claims.iss)) invalid('a service reads the grants given at itself: name serviceUserId, and agentDid to narrow');
+      if (agentDid !== undefined && (typeof agentDid !== 'string' || !agentDid.startsWith('did:'))) invalid('agentDid must be an agent DID');
+      return { grants: await this.#userGrants(claims.iss, serviceUserRefOf(claims.iss, userId()), agentDid as string | undefined) };
+    }
     if (requestId !== undefined) {
       if (typeof requestId !== 'string' || requestId.length === 0) invalid('requestId must name a consent request');
-      const request = await this.#options.repo.findRequest(requestId);
+      const request = await this.#options.repo.findRequest(requestId as string);
       if (!request) throw new HelixError(ErrorCode.CONSENT_REQUEST_NOT_FOUND, 'Consent request not found', 404);
       if (request.agentDid !== claims.iss) {
         throw new HelixError(ErrorCode.CONSENT_REQUEST_INVALID, 'Only the agent a consent request names may read its grants', 403);
       }
       const asked = request.grant.allowedAction;
-      const grants = await this.#liveGrants(request.serviceDid, request.serviceUserRef, claims.iss);
+      const grants = await this.#userGrants(request.serviceDid, request.serviceUserRef, claims.iss);
       return { grants: grants.filter((grant) => asked.every((scope) => grant.credentialSubject.allowedAction.includes(scope))) };
     }
-    if (typeof serviceDid !== 'string' || !serviceDid.startsWith('did:')) invalid('serviceDid must be the service DID (or name a requestId)');
-    if (typeof serviceUserId !== 'string' || serviceUserId.length === 0 || serviceUserId.length > 256) invalid('serviceUserId must name the service user (1 to 256 characters)');
-    return { grants: await this.#liveGrants(serviceDid, serviceUserRefOf(serviceDid, serviceUserId), claims.iss) };
+    if (serviceDid !== undefined && (typeof serviceDid !== 'string' || !serviceDid.startsWith('did:'))) invalid('serviceDid must be the service DID');
+    if (serviceUserId !== undefined) {
+      if (serviceDid === undefined) invalid('serviceUserId is the service\'s own id for the user: name serviceDid with it');
+      return { grants: await this.#userGrants(serviceDid as string, serviceUserRefOf(serviceDid as string, userId()), claims.iss) };
+    }
+    // Every grant a user gave this agent: a first link signed by a user key of this deployment.
+    const mine: Array<{ revokedAt: string | null; credential: SignedDelegationHop }> = [];
+    for (const grant of await this.#options.credentials.grantsGivenTo(claims.iss)) {
+      if (serviceDid !== undefined && grant.credential.credentialSubject.invocationTarget !== serviceDid) continue;
+      if ((await this.#options.repo.findUserKey(grant.credential.issuer)) !== null) mine.push(grant);
+    }
+    return { grants: this.#live(mine) };
   }
 
-  /** The user key that signed the grant `id`, when `id` is a first link a user of this deployment signed. */
-  async #grantKey(id: unknown): Promise<{ id: string; key: UserKeyRow }> {
+  /** The grant `id` and the user key that signed it, when `id` is a first link a user of this deployment signed. */
+  async #grant(id: unknown): Promise<{ id: string; key: UserKeyRow; hop: SignedDelegationHop }> {
     if (typeof id !== 'string' || id.length === 0) invalid('consentId is required');
-    const chain = await this.#options.credentials.chainOf(id);
+    const chain = await this.#options.credentials.chainOf(id as string);
     const key = chain.length === 1 ? await this.#options.repo.findUserKey(chain[0]!.issuer) : null;
     if (!key) throw new HelixError(ErrorCode.CONSENT_NOT_FOUND, 'Consent not found', 404);
-    return { id, key };
+    return { id: id as string, key, hop: chain[0]! };
   }
 
   /**
-   * `POST /v1/consent/withdrawals`: the service withdraws its user's consent
-   * (the user withdrew in the service's settings). The grant is revoked by a
-   * request signed under the user's key, and every link under it with it.
-   * The service cannot revoke in the user's name any other way.
+   * `POST /v1/consent/withdrawals`: a withdrawal on the user's behalf, in a
+   * request signed by the service the consent was given at (the user
+   * withdrew in its settings) or by the agent it was given to (the user said
+   * so in chat). The grant is revoked by a request signed under the user's
+   * key, and every link under it with it. Neither can revoke in the user's
+   * name any other way.
    */
   async withdrawConsent(jws: unknown, requestId: string): Promise<WithdrawnConsent> {
     const claims = await this.#verify(jws, CONSENT_WITHDRAWAL_TYP, this.audiences.withdrawals);
-    const grant = await this.#grantKey(claims['consentId']);
-    if (claims.iss !== grant.key.serviceDid) {
-      throw new HelixError(ErrorCode.CONSENT_REQUEST_INVALID, 'Only the service the consent was given at may withdraw it', 403);
+    const grant = await this.#grant(claims['consentId']);
+    if (claims.iss !== grant.key.serviceDid && claims.iss !== grant.hop.credentialSubject.invoker) {
+      throw new HelixError(ErrorCode.CONSENT_REQUEST_INVALID, 'Only the service the consent was given at, or the agent it was given to, may withdraw it', 403);
     }
     const withdrawn = await this.#withdraw(grant, requestId);
     if (withdrawn === null) throw new HelixError(ErrorCode.CONSENT_WITHDRAWN, 'This consent is already withdrawn', 409);
     return withdrawn;
   }
 
-  /**
-   * A withdrawal the host decided, with no request from the service: e.g. an
-   * agent's owner removes what a user allowed it. Same effect as the
-   * service's withdrawal. Null when it is already withdrawn.
-   */
-  async withdrawConsentById(consentId: string, requestId: string): Promise<WithdrawnConsent | null> {
-    return this.#withdraw(await this.#grantKey(consentId), requestId);
+  /** The agent a grant was given to, for a host deciding whether its caller owns that agent. Throws when `consentId` names no grant. */
+  async agentOfConsent(consentId: string): Promise<string> {
+    return (await this.#grant(consentId)).hop.credentialSubject.invoker as string;
   }
 
-  async #withdraw(grant: { id: string; key: UserKeyRow }, requestId: string): Promise<WithdrawnConsent | null> {
-    const { id, key } = grant;
+  /**
+   * A withdrawal the host decided, with no signed request: the account that
+   * owns the agent a grant was given to removes it (the host checks that
+   * first, {@link agentOfConsent}). Same effect as a signed withdrawal. Null
+   * when it is already withdrawn.
+   */
+  async withdrawConsentById(consentId: string, requestId: string): Promise<WithdrawnConsent | null> {
+    return this.#withdraw(await this.#grant(consentId), requestId);
+  }
+
+  async #withdraw(grant: { id: string; key: UserKeyRow; hop: SignedDelegationHop }, requestId: string): Promise<WithdrawnConsent | null> {
+    const { id, key, hop } = grant;
     // A shredded key signed nothing that is still valid: there is nothing left to revoke under it.
     if (key.shreddedAt !== null) throw new HelixError(ErrorCode.USER_KEY_NOT_SIGNABLE, 'The user key of this consent is gone', 409);
     try {
-      const outcome = await this.#options.revocations.revoke(id, this.#options.userKeys.signerOf(key), requestId, CONSENT_WITHDRAWN_REASON);
+      // Recorded as the grant's revocation, with why and what was consented to beside it.
+      const outcome = await this.#options.revocations.revoke(id, this.#options.userKeys.signerOf(key), requestId, {
+        reason: CONSENT_WITHDRAWN_REASON,
+        authorization: { source: 'delegation', decision: 'denied', delegationRef: id, scopeId: scopeReference(hop.credentialSubject.allowedAction) },
+        responsibleParty: key.serviceDid,
+      });
       return { consentId: id, userDid: key.did, revoked: outcome.revoked };
     } catch (error) {
       if (error instanceof HelixError && error.code === ErrorCode.VC_ALREADY_REVOKED) return null;
