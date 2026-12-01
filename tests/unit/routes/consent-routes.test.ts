@@ -5,7 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { errorHandler } from '../../../src/middleware/errorHandler.js';
 import consentRoutes, { readCookie } from '../../../src/routes/consent/index.js';
-import { CONSENT_PAGE_CSP, escapeHtml, renderConsentPage } from '../../../src/routes/consent/page.js';
+import { CONSENT_PAGE_CSP, escapeHtml, formatUtc, renderConsentOutcome, renderConsentPage, renderStartAtService } from '../../../src/routes/consent/page.js';
 import { CONSENT_PAGE_COOKIE } from '../../../src/services/consent/consent.service.js';
 import { AGENT, API, SERVICE, consentWorld, type ConsentWorld } from '../services/consent/harness.js';
 
@@ -257,5 +257,27 @@ describe('consent routes', () => {
     expect(renderConsentPage(page, '/consent/x')).toContain('<img src="https://shop.example/l.png?a=1&amp;b=&quot;2&quot;"');
     expect(escapeHtml(`'`)).toBe('&#39;');
     expect(SERVICE.did).toContain('did:web');
+  });
+
+  it('shows the service initial without a logo, each duration with its end time, and a badge per outcome', async () => {
+    const world = consentWorld();
+    const page = await world.openPage((await world.consent.createRequest(await world.requestJws({}), 'r')).id);
+    const html = renderConsentPage(page, '/consent/x');
+    expect(html).not.toContain('<img');
+    expect(html).toContain(`<span class="party">${escapeHtml([...page.serviceName][0])}</span>`);
+    expect(html).toContain('<b>Just this once</b><small>5 minutes</small>');
+    const longest = page.durations[page.durations.length - 1]!;
+    expect(html).toContain(`<b>Longest offered</b><small>until ${formatUtc(longest.validUntil)}</small>`);
+    expect(html).toContain(`<strong data-testid="consent-window">${formatUtc(page.request.grant.validUntil)}</strong>`);
+    const day = { value: '1d', label: '1 day', validUntil: Date.UTC(2026, 11, 2, 9, 5) };
+    expect(renderConsentPage({ ...page, durations: [day] }, '/consent/x')).toContain('<b>1 day</b><small>until 2 Dec 2026, 09:05 UTC</small>');
+    expect(formatUtc('2026-12-01T12:09:44.441Z')).toBe('1 Dec 2026, 12:09 UTC');
+    expect(formatUtc('not a time')).toBe('not a time');
+    expect(renderConsentOutcome('Access allowed', 'm', 'consent-approved')).toContain('<div class="badge ok">');
+    expect(renderConsentOutcome('Access declined', 'm', 'consent-denied')).toContain('<div class="badge declined">');
+    expect(renderConsentOutcome('Consent not given', 'm', 'consent-error-X')).toContain('<div class="badge error">');
+    expect(renderStartAtService('Shop', null)).not.toContain('class="button"');
+    expect(renderStartAtService('Shop', 'https://shop.example/a')).toContain('<a class="button" href="https://shop.example/a" data-testid="consent-start-link">Go to Shop</a>');
+    expect(html).not.toContain('<script');
   });
 });
