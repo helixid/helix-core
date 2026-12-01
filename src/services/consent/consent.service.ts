@@ -23,9 +23,13 @@
  *    proof is refused: a service never signs for a user. The answer is the
  *    `authorizationUrl` (the consent page), which the middleware puts in its
  *    signed `needs_authorization` challenge.
- * 2. `openPage` (`GET /consent/:id`): Helix shows exactly that grant, branded
- *    as the service, the durations the user may choose from, and a fresh
- *    page-session token (cookie and form).
+ * 2. `openPage` (`GET /consent/:id`): the page opens only with a consent
+ *    pass the request's service signed for that request and that request's
+ *    user, after logging the user in with its own login (Helix runs no
+ *    end-user login), or with the page session such a pass started. Helix
+ *    then shows exactly that grant, branded as the service, the durations the
+ *    user may choose from, and a fresh page-session token (cookie and form).
+ *    Without either, the page says to start at the service.
  * 3. `approve` (`POST /consent/:id/approve`): only with that page session,
  *    the digest of the grant the page showed, and the duration chosen. Helix
  *    signs ONE grant with the user's pairwise key (UserKeyService), valid
@@ -69,6 +73,8 @@ import type { RevocationService } from '../revocation/revocation.service.js';
 import { consentDurationChoices, chosenValidUntil, type ConsentDurationChoice } from './duration.js';
 import {
   CONSENT_LOOKUP_TYP,
+  CONSENT_PASS_MAX_SECONDS,
+  CONSENT_PASS_TYP,
   CONSENT_REQUEST_TYP,
   CONSENT_WITHDRAWAL_TYP,
   MemoryJtiStore,
@@ -144,6 +150,23 @@ export interface ConsentPage {
   /** How long the user may allow this for, shortest first; the last is the longest the service asks for. */
   durations: ConsentDurationChoice[];
 }
+
+/** How a browser asks for the consent page: the service's pass, or the page session a pass started. */
+export interface ConsentPageAccess {
+  /** The `pass` the service put in the link (a `helix-consent-pass+jwt`). */
+  pass?: unknown;
+  /** The page-session cookie this browser holds for the request. */
+  cookieToken?: unknown;
+}
+
+/**
+ * What `GET /consent/:id` shows: the page (`started` when a pass just began
+ * its session, so the route sets the cookie and drops the pass from the
+ * address), or where to start instead.
+ */
+export type ConsentPageOpening =
+  | ({ kind: 'page'; started: boolean } & ConsentPage)
+  | { kind: 'start-at-service'; serviceName: string; returnUrl: string | null };
 
 export interface ApprovedConsent {
   /** The grant's id. */
@@ -374,19 +397,61 @@ export class ConsentService {
     return request;
   }
 
-  /** `GET /consent/:id`: the grant as the page shows it, with a fresh page-session token (the previous one stops working). */
-  async openPage(id: string): Promise<ConsentPage> {
+  /**
+   * `GET /consent/:id`. With a valid pass: a fresh page session (the previous
+   * one stops working). With the page session's cookie and no pass: the same
+   * page again (a reload). Otherwise: where to start (the service), since only
+   * the service knows who its user is.
+   */
+  async openPage(id: string, access: ConsentPageAccess = {}): Promise<ConsentPageOpening> {
     const request = await this.#pending(id);
-    const pageToken = randomBytes(32).toString('base64url');
-    const opened = await this.#options.repo.transitionRequest(id, 'pending', { pageTokenHash: sha256(pageToken) });
-    if (!opened) throw new HelixError(ErrorCode.CONSENT_REQUEST_CLOSED, 'This consent request is closed', 410);
-    return {
-      request: opened,
+    const serviceName = request.display?.serviceName ?? (await this.#options.serviceOf(request.serviceDid))?.name ?? request.serviceDid;
+    const page = async (row: ConsentRequestRow, pageToken: string, started: boolean): Promise<ConsentPageOpening> => ({
+      kind: 'page',
+      started,
+      request: row,
       pageToken,
-      serviceName: request.display?.serviceName ?? (await this.#options.serviceOf(request.serviceDid))?.name ?? request.serviceDid,
+      serviceName,
       agentName: request.display?.agentName ?? (await this.#options.agentNameOf?.(request.agentDid)) ?? request.agentDid,
       durations: consentDurationChoices(this.#clock(), request.windowUntil.getTime()),
+    });
+    if (access.pass !== undefined && access.pass !== '') {
+      await this.#checkPass(request, access.pass);
+      const pageToken = randomBytes(32).toString('base64url');
+      const opened = await this.#options.repo.transitionRequest(id, 'pending', { pageTokenHash: sha256(pageToken) });
+      if (!opened) throw new HelixError(ErrorCode.CONSENT_REQUEST_CLOSED, 'This consent request is closed', 410);
+      return page(opened, pageToken, true);
+    }
+    const { cookieToken } = access;
+    if (typeof cookieToken === 'string' && request.pageTokenHash !== null && sha256(cookieToken) === request.pageTokenHash) {
+      return page(request, cookieToken, false);
+    }
+    return { kind: 'start-at-service', serviceName, returnUrl: request.returnUrl };
+  }
+
+  /**
+   * A consent pass: signed by the request's service (its DID's key), for this
+   * page, this request and this request's user, short-lived, used once.
+   */
+  async #checkPass(request: ConsentRequestRow, pass: unknown): Promise<void> {
+    const refuse = (why: string): never => {
+      throw new HelixError(ErrorCode.CONSENT_PASS_INVALID, `The link to this consent page is not valid (${why}); start again at the service`, 403);
     };
+    let claims: Awaited<ReturnType<typeof verifySignedRequest>>;
+    try {
+      claims = await this.#verify(pass, CONSENT_PASS_TYP, this.pageUrl(request.id));
+    } catch (error) {
+      if (error instanceof HelixError) refuse(error.message);
+      throw error;
+    }
+    if (claims.iss !== request.serviceDid) refuse('signed by another service');
+    if (claims['consentRequestId'] !== request.id) refuse('for another consent request');
+    const exp = claims['exp'];
+    if (typeof exp !== 'number' || !Number.isInteger(exp)) refuse('no expiry');
+    if ((exp as number) - claims.iat > CONSENT_PASS_MAX_SECONDS || (exp as number) <= claims.iat) refuse(`it must expire within ${CONSENT_PASS_MAX_SECONDS} seconds`);
+    if ((exp as number) * 1000 <= this.#clock()) refuse('expired');
+    const userId = claims['serviceUserId'];
+    if (typeof userId !== 'string' || serviceUserRefOf(request.serviceDid, userId) !== request.serviceUserRef) refuse('for another user');
   }
 
   /** The request, checked against the page session the click carries: the cookie and the form both hold its token. */

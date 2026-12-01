@@ -30,6 +30,13 @@ export const CONSENT_REQUEST_TYP = 'helix-consent-request+jwt';
 export const CONSENT_LOOKUP_TYP = 'helix-consent-lookup+jwt';
 /** A service withdrawing a user's consent on the user's behalf. */
 export const CONSENT_WITHDRAWAL_TYP = 'helix-consent-withdrawal+jwt';
+/**
+ * A service handing its logged-in user to Helix's consent page: a pass for one
+ * consent request and that request's user, short-lived and used once.
+ */
+export const CONSENT_PASS_TYP = 'helix-consent-pass+jwt';
+/** The longest a consent pass may live (`exp - iat`): the service redirects its user at once. */
+export const CONSENT_PASS_MAX_SECONDS = 120;
 
 /** How far a request's `iat` may be from now. */
 export const SIGNED_REQUEST_SKEW_SECONDS = 300;

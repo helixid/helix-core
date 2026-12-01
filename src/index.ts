@@ -188,6 +188,8 @@ export type {
   ConsentServiceInfo,
   ConsentServiceOptions,
   CreatedConsentRequest,
+  ConsentPageAccess,
+  ConsentPageOpening,
   WithdrawnConsent,
 } from './services/consent/consent.service.js';
 export { UserKeyService, serviceUserRefOf, userKeyGrantsFrom, ORPHAN_USER_KEY_MS } from './services/consent/user-key.service.js';
@@ -198,6 +200,8 @@ export {
   CONSENT_REQUEST_TYP,
   CONSENT_LOOKUP_TYP,
   CONSENT_WITHDRAWAL_TYP,
+  CONSENT_PASS_TYP,
+  CONSENT_PASS_MAX_SECONDS,
   SIGNED_REQUEST_SKEW_SECONDS,
   MemoryJtiStore,
   signRequest,

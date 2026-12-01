@@ -137,7 +137,7 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
     expect((await world.consentTo(asked, SERVICE.signer, '1h', 'orders:write' as never)).approved.hop.credentialSubject.allowedAction).toEqual(['orders:write']);
     expect((await world.consentTo(asked)).approved.hop.credentialSubject.allowedAction).toEqual(['orders:read', 'orders:write', 'orders:refund']);
     const created = await world.consent.createRequest(await world.requestJws(asked), 'r');
-    const page = await world.consent.openPage(created.id);
+    const page = await world.openPage(created.id);
     const click = { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration: '1h' };
     for (const scopes of [[], ['payments:write'], ['orders:read', 'payments:write'], [7], 7]) {
       expect((await refusal(world.consent.approve(created.id, { ...click, scopes }, 'r'))).code).toBe(ErrorCode.CONSENT_SCOPES_INVALID);
@@ -154,17 +154,17 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
   it('names the agent by display, else by its registered name, else by its DID', async () => {
     const world = consentWorld({ agentNames: { [AGENT.did]: 'Travel Planner Agent' } });
     const registered = await world.consent.createRequest(await world.requestJws({}), 'r');
-    expect((await world.consent.openPage(registered.id)).agentName).toBe('Travel Planner Agent');
+    expect((await world.openPage(registered.id)).agentName).toBe('Travel Planner Agent');
     const branded = await world.consent.createRequest(await world.requestJws({ display: { agentName: 'Travel bot' } }), 'r');
-    expect((await world.consent.openPage(branded.id)).agentName).toBe('Travel bot');
+    expect((await world.openPage(branded.id)).agentName).toBe('Travel bot');
     const unknown = await world.consent.createRequest(await world.requestJws({ grant: world.grant({ agent: OTHER_AGENT.did }) }), 'r');
-    expect((await world.consent.openPage(unknown.id)).agentName).toBe(OTHER_AGENT.did);
+    expect((await world.openPage(unknown.id)).agentName).toBe(OTHER_AGENT.did);
   });
 
   it('signs nothing until the user has chosen how long', async () => {
     const world = consentWorld();
     const created = await world.consent.createRequest(await world.requestJws({}), 'r');
-    const page = await world.consent.openPage(created.id);
+    const page = await world.openPage(created.id);
     const click = { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest };
     for (const duration of [undefined, '', 'forever', 3600, ['1h']]) {
       expect((await refusal(world.consent.approve(created.id, { ...click, duration }, 'r'))).code).toBe(ErrorCode.CONSENT_DURATION_INVALID);
@@ -177,16 +177,16 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
   it('brands the page from display, else the known service name, else the DID', async () => {
     const world = consentWorld();
     const branded = await world.consent.createRequest(await world.requestJws({ display: { serviceName: 'Shop & Co', agentName: 'Travel bot', logoUrl: 'https://shop.example/logo.png' } }), 'r');
-    expect(await world.consent.openPage(branded.id)).toMatchObject({ serviceName: 'Shop & Co', agentName: 'Travel bot' });
+    expect(await world.openPage(branded.id)).toMatchObject({ serviceName: 'Shop & Co', agentName: 'Travel bot' });
     const plain = await world.consent.createRequest(await world.requestJws({ grant: world.grant({ service: OTHER_SERVICE.did }) }, OTHER_SERVICE.signer), 'r');
-    expect((await world.consent.openPage(plain.id)).serviceName).toBe(OTHER_SERVICE.did);
+    expect((await world.openPage(plain.id)).serviceName).toBe(OTHER_SERVICE.did);
   });
 
   it('records the result: pending, then approved with the hop, or expired', async () => {
     const world = consentWorld();
     const created = await world.consent.createRequest(await world.requestJws({}), 'r');
     expect(await world.consent.result(created.id)).toEqual({ id: created.id, status: 'pending', expiresAt: created.expiresAt });
-    const page = await world.consent.openPage(created.id);
+    const page = await world.openPage(created.id);
     const approved = await world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration: 'window' }, 'r');
     const result = await world.consent.result(created.id);
     expect(result).toEqual({ id: created.id, status: 'approved', expiresAt: created.expiresAt, consentId: approved.hop.id, hop: approved.hop });
@@ -199,7 +199,7 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
     const late = await world.consent.createRequest(await world.requestJws({}), 'r');
     world.advance(601);
     expect((await world.consent.result(late.id)).status).toBe('expired');
-    expect((await refusal(world.consent.openPage(late.id))).code).toBe(ErrorCode.CONSENT_REQUEST_CLOSED);
+    expect((await refusal(world.openPage(late.id))).code).toBe(ErrorCode.CONSENT_REQUEST_CLOSED);
     expect((await refusal(world.consent.result('nope'))).code).toBe(ErrorCode.CONSENT_REQUEST_NOT_FOUND);
     // Nothing is deleted: the row says what became of the request, however long ago.
     expect((await world.repo.findRequest(late.id))!.status).toBe('expired');
@@ -208,9 +208,80 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
     await world.consent.createRequest(await world.requestJws({}), 'r');
     expect((await world.repo.findRequest(unanswered.id))!.status).toBe('expired');
     expect((await world.consent.result(unanswered.id)).status).toBe('expired');
-    expect((await refusal(world.consent.openPage(unanswered.id))).message).toMatch(/expired/);
+    expect((await refusal(world.openPage(unanswered.id))).message).toMatch(/expired/);
     expect(await world.consent.result(created.id)).toMatchObject({ status: 'approved', consentId: 'urn:zcap:gone' });
     expect((await world.vcRepo.findByVcId(approved.hop.id))?.revokedAt ?? null).toBeNull();
+  });
+});
+
+describe('the page opens only from the service, after its login: the consent pass', () => {
+  it('without a pass or a page session, the page says to start at the service, and signs nothing', async () => {
+    const world = consentWorld();
+    const created = await world.consent.createRequest(await world.requestJws({ returnUrl: 'https://shop.example/agent' }), 'r');
+
+    expect(await world.consent.openPage(created.id)).toEqual({ kind: 'start-at-service', serviceName: 'Shop', returnUrl: 'https://shop.example/agent' });
+    expect(await world.consent.openPage(created.id, { pass: '', cookieToken: 'guessed' })).toMatchObject({ kind: 'start-at-service' });
+    // Nothing a browser can send without a pass reaches the click.
+    expect((await refusal(world.consent.approve(created.id, { cookieToken: 'guessed', formToken: 'guessed', grantDigest: 'x', duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
+  });
+
+  it('a valid pass starts the page session; a reload with its cookie shows the same page; a new pass starts a new one', async () => {
+    const world = consentWorld();
+    const created = await world.consent.createRequest(await world.requestJws({}), 'r');
+
+    const first = await world.consent.openPage(created.id, { pass: await world.passJws(created.id) });
+    expect(first).toMatchObject({ kind: 'page', started: true, serviceName: 'Shop' });
+    if (first.kind !== 'page') throw new Error('no page');
+    const reload = await world.consent.openPage(created.id, { cookieToken: first.pageToken });
+    expect(reload).toMatchObject({ kind: 'page', started: false, pageToken: first.pageToken });
+
+    const second = await world.openPage(created.id);
+    expect(second.pageToken).not.toBe(first.pageToken);
+    expect(await world.consent.openPage(created.id, { cookieToken: first.pageToken })).toMatchObject({ kind: 'start-at-service' });
+    // The session the pass started is what the click needs.
+    const approved = await world.consent.approve(created.id, { cookieToken: second.pageToken, formToken: second.pageToken, grantDigest: second.request.grantDigest, duration: 'window' }, 'r');
+    expect(approved.hop.credentialSubject.invoker).toBe(AGENT.did);
+  });
+
+  it.each([
+    ['signed by another service', async (w: ConsentWorld, id: string) => w.passJws(id, { signer: OTHER_SERVICE.signer }), /another service/],
+    ['for another request', async (w: ConsentWorld, id: string) => w.passJws(id, { claims: { consentRequestId: 'someone-elses' } }), /another consent request/],
+    ['for another user', async (w: ConsentWorld, id: string) => w.passJws(id, { userId: 'user-2' }), /another user/],
+    ['with no expiry', async (w: ConsentWorld, id: string) => w.passJws(id, { claims: { exp: undefined } }), /no expiry/],
+    ['living longer than two minutes', async (w: ConsentWorld, id: string) => w.passJws(id, { ttlSeconds: 121 }), /within 120 seconds/],
+    ['expiring before it was made', async (w: ConsentWorld, id: string) => w.passJws(id, { ttlSeconds: 0 }), /within 120 seconds/],
+    ['of another kind', async (w: ConsentWorld, id: string) => signRequest({ consentRequestId: id, serviceUserId: 'user-1', exp: Math.floor(w.now() / 1000) + 60 }, SERVICE.signer, CONSENT_REQUEST_TYP, `${API}/consent/${id}`, w.now()), /typ must be/],
+    ['for another page', async (w: ConsentWorld, id: string) => signRequest({ consentRequestId: id, serviceUserId: 'user-1', exp: Math.floor(w.now() / 1000) + 60 }, SERVICE.signer, 'helix-consent-pass+jwt', `${API}/consent/other`, w.now()), /aud must be/],
+    ['that is not a JWS', async () => 'not-a-pass', /compact JWS/],
+  ])('refuses a pass %s, and opens no session', async (_label, make, message) => {
+    const world = consentWorld();
+    const created = await world.consent.createRequest(await world.requestJws({}), 'r');
+
+    const error = await refusal(world.consent.openPage(created.id, { pass: await make(world, created.id) }));
+    expect(error.code).toBe(ErrorCode.CONSENT_PASS_INVALID);
+    expect(error.httpStatus).toBe(403);
+    expect(error.message).toMatch(message);
+    expect((await world.repo.findRequest(created.id))?.pageTokenHash).toBeNull();
+  });
+
+  it('refuses a pass that has expired, and one used before', async () => {
+    const world = consentWorld();
+    const created = await world.consent.createRequest(await world.requestJws({}), 'r');
+    const pass = await world.passJws(created.id, { ttlSeconds: 30 });
+
+    expect(await world.consent.openPage(created.id, { pass })).toMatchObject({ kind: 'page' });
+    expect((await refusal(world.consent.openPage(created.id, { pass }))).message).toMatch(/already used/);
+    const late = await world.passJws(created.id, { ttlSeconds: 30 });
+    world.advance(31);
+    expect((await refusal(world.consent.openPage(created.id, { pass: late }))).message).toMatch(/expired/);
+  });
+
+  it('a request that is closed says so, with or without a pass', async () => {
+    const world = consentWorld();
+    const { created } = await world.consentTo();
+
+    expect((await refusal(world.consent.openPage(created.id, { pass: await world.passJws(created.id) }))).code).toBe(ErrorCode.CONSENT_REQUEST_CLOSED);
+    expect((await refusal(world.consent.openPage(created.id))).code).toBe(ErrorCode.CONSENT_REQUEST_CLOSED);
   });
 });
 
@@ -231,10 +302,10 @@ describe('Helix never signs without the click (point 3)', () => {
     const digest = hashJson((await world.repo.findRequest(created.id))!.grant);
     // Never opened: no session at all.
     expect((await refusal(world.consent.approve(created.id, { cookieToken: 'x', formToken: 'x', grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
-    const page = await world.consent.openPage(created.id);
+    const page = await world.openPage(created.id);
     expect((await refusal(world.consent.approve(created.id, { cookieToken: undefined, formToken: page.pageToken, grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
     expect((await refusal(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: 'other', grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
-    const reopened = await world.consent.openPage(created.id);
+    const reopened = await world.openPage(created.id);
     expect((await refusal(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: digest, duration: 'window' }, 'r'))).code).toBe(ErrorCode.CONSENT_PAGE_SESSION_INVALID);
     await world.consent.approve(created.id, { cookieToken: reopened.pageToken, formToken: reopened.pageToken, grantDigest: digest, duration: 'window' }, 'r');
     expect(world.audit.ofType('consent.approved')).toHaveLength(1);
@@ -245,7 +316,7 @@ describe('Helix never signs without the click (point 3)', () => {
   it('refuses a grant altered between the screen and the click', async () => {
     const world = consentWorld();
     const created = await world.consent.createRequest(await world.requestJws({}), 'r');
-    const page = await world.consent.openPage(created.id);
+    const page = await world.openPage(created.id);
     const shown = page.request.grantDigest;
     const wider = hashJson({ ...page.request.grant, allowedAction: ['orders:read', 'orders:write'] });
     const click = { cookieToken: page.pageToken, formToken: page.pageToken, duration: 'window' };
@@ -260,7 +331,7 @@ describe('Helix never signs without the click (point 3)', () => {
   it('declines without signing', async () => {
     const world = consentWorld();
     const created = await world.consent.createRequest(await world.requestJws({ returnUrl: 'https://shop.example/back' }), 'r');
-    const page = await world.consent.openPage(created.id);
+    const page = await world.openPage(created.id);
     expect(await world.consent.deny(created.id, { cookieToken: page.pageToken, formToken: page.pageToken }, 'r')).toEqual({ returnUrl: 'https://shop.example/back' });
     expect((await world.consent.result(created.id)).status).toBe('denied');
     // The decline says whose request it was, at which service, and for what.
@@ -274,7 +345,7 @@ describe('Helix never signs without the click (point 3)', () => {
   it('puts the request back when signing fails, so the user can try again', async () => {
     const world = consentWorld();
     const created = await world.consent.createRequest(await world.requestJws({}), 'r');
-    const page = await world.consent.openPage(created.id);
+    const page = await world.openPage(created.id);
     const issue = world.credentials.issueUserRootHop.bind(world.credentials);
     world.credentials.issueUserRootHop = async () => {
       throw new Error('store down');
@@ -282,7 +353,7 @@ describe('Helix never signs without the click (point 3)', () => {
     await expect(world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration: 'window' }, 'r')).rejects.toThrow('store down');
     expect((await world.repo.findRequest(created.id))!.status).toBe('pending');
     world.credentials.issueUserRootHop = issue;
-    const reopened = await world.consent.openPage(created.id);
+    const reopened = await world.openPage(created.id);
     await world.consent.approve(created.id, { cookieToken: reopened.pageToken, formToken: reopened.pageToken, grantDigest: reopened.request.grantDigest, duration: 'window' }, 'r');
   });
 

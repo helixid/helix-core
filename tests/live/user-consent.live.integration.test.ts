@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   CONSENT_LOOKUP_TYP,
+  CONSENT_PASS_TYP,
   CONSENT_REQUEST_TYP,
   CONSENT_WITHDRAWAL_TYP,
   EnvSigner,
@@ -68,10 +69,21 @@ describe.skipIf(process.env['LIVE_DID_METHOD'] !== 'web')('User consent (L3-H) l
     const created = await post('/v1/consent/requests', await signRequest({ serviceUserId: 'live-user', grant }, service.signer, CONSENT_REQUEST_TYP, `${api.baseUrl}/v1/consent/requests`));
     expect(created.status, JSON.stringify(created.body)).toBe(201);
 
-    // The page: its session cookie and form; the click.
-    const page = await fetch(created.body.authorizationUrl.replace(/^https?:\/\/[^/]+/, api.baseUrl));
+    // Without the service's pass the page only says to start at the service.
+    const pageUrl = created.body.authorizationUrl.replace(/^https?:\/\/[^/]+/, api.baseUrl);
+    expect((await fetch(pageUrl)).status).toBe(403);
+    // The service logged its user in and hands them over with a pass: it starts the page session, then the page loads.
+    const pass = await signRequest(
+      { consentRequestId: created.body.id, serviceUserId: 'live-user', exp: Math.floor(Date.now() / 1000) + 60 },
+      service.signer,
+      CONSENT_PASS_TYP,
+      created.body.authorizationUrl,
+    );
+    const arrival = await fetch(`${pageUrl}?pass=${encodeURIComponent(pass)}`, { redirect: 'manual' });
+    expect(arrival.status).toBe(303);
+    const cookie = String(arrival.headers.get('set-cookie')).split(';')[0]!;
+    const page = await fetch(pageUrl, { headers: { cookie } });
     expect(page.status).toBe(200);
-    const cookie = String(page.headers.get('set-cookie')).split(';')[0]!;
     const html = await page.text();
     const field = (name: string): string => new RegExp(`name="${name}" value="([^"]+)"`).exec(html)![1]!;
     const approve = await fetch(`${api.baseUrl}/consent/${created.body.id}/approve`, {
