@@ -21,7 +21,7 @@ import {
   type PublicKeyJwk,
 } from '../../../../src/core/index.js';
 import { pendingHopReissuer } from '../../../../src/services/custody/hop-reissue.js';
-import type { CustodyDidRecords } from '../../../../src/services/custody/custody.service.js';
+import { HELIX_ID_SERVICE_TYPE, type CustodyDidRecords } from '../../../../src/services/custody/custody.service.js';
 import { HOST, clientKey, enrollmentSignature, CustodyEvents, events, harness, rotationProof, type ClientKey, type Harness } from './harness.js';
 
 async function documentOf(h: Harness, did: string): Promise<AgentDidDocument> {
@@ -403,6 +403,29 @@ describe('mixed custody per agent (point 4)', () => {
     const report = buildConformanceReport({ implementation: { name: 'Helix ID', version: '3', claims: [{ profile: 'core', level: 'L1' }] }, subjects: await h.service.conformanceSubjects() });
     expect(report.claimSet.map((entry) => entry.did)).toEqual([enrolled.did]);
     expect(report.excluded.map((entry) => [entry.did, entry.label])).toEqual([[custodial.did, 'custody: helix']]);
+  });
+});
+
+describe("a service's DID document names its Helix", () => {
+  it('names this Helix (#helix, HelixIdService) on a service, Helix-hosted or own-hosted, and not on an agent', async () => {
+    const h = harness();
+    const hosted = await h.service.createService({ name: 'Hosted', domain: 'hosted.example', requiredScopes: ['read'], keyCustody: 'helix', didHosting: 'helix' }, h.context());
+    const helixEntry = { id: '#helix', type: HELIX_ID_SERVICE_TYPE, serviceEndpoint: `https://${HOST}` };
+    expect((await documentOf(h, hosted.did)).service).toContainEqual(helixEntry);
+
+    const own = await h.service.createService(
+      { name: 'Own', domain: 'own.example', requiredScopes: ['read'], keyCustody: 'helix', didHosting: 'own', did: 'did:web:own.example:services:svc' },
+      h.context(),
+    );
+    // The document the owner downloads and publishes carries it too: that is how an agent learns the service's Helix.
+    expect(own.documents!.didDocument.service).toContainEqual(helixEntry);
+
+    const agent = await h.service.createAgent({ name: 'Agent', keyCustody: 'helix' }, h.context());
+    expect(((await documentOf(h, agent.did)).service as { type: string }[]).some((entry) => entry.type === HELIX_ID_SERVICE_TYPE)).toBe(false);
+
+    const configured = harness({ helixApiUrl: 'https://api.helix.example/' });
+    const named = await configured.service.createService({ name: 'Named', domain: 'named.example', requiredScopes: ['read'], keyCustody: 'helix' }, configured.context());
+    expect((await documentOf(configured, named.did)).service).toContainEqual({ ...helixEntry, serviceEndpoint: 'https://api.helix.example' });
   });
 });
 

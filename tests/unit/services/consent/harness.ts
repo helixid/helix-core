@@ -22,9 +22,10 @@ import { StatusListPublisher, StatusListService } from '../../../../src/services
 import { RevocationService } from '../../../../src/services/revocation/revocation.service.js';
 import { DbKeyStore } from '../../../../src/services/custody/db-key-store.js';
 import { UserKeyService, userKeyGrantsFrom } from '../../../../src/services/consent/user-key.service.js';
-import { ConsentService, type ConsentServiceOptions } from '../../../../src/services/consent/consent.service.js';
+import { ConsentService, type ConsentPageOpening, type ConsentServiceOptions } from '../../../../src/services/consent/consent.service.js';
 import {
   CONSENT_LOOKUP_TYP,
+  CONSENT_PASS_TYP,
   CONSENT_REQUEST_TYP,
   CONSENT_WITHDRAWAL_TYP,
   signRequest,
@@ -124,13 +125,40 @@ export function consentWorld(options: WorldOptions = {}) {
   const requestJws = (body: Record<string, unknown>, signer: Signer = SERVICE.signer): Promise<string> =>
     signed({ serviceUserId: 'user-1', grant: grant(), ...body }, signer, CONSENT_REQUEST_TYP, 'requests');
   const lookupJws = (body: Record<string, unknown>, signer: Signer = AGENT.signer): Promise<string> => signed(body, signer, CONSENT_LOOKUP_TYP, 'grants');
+  /** The agent asking about the request made for its challenge (`challengeRef`). */
+  const challengeLookupJws = (body: Record<string, unknown>, signer: Signer = AGENT.signer): Promise<string> => signed(body, signer, CONSENT_LOOKUP_TYP, 'challenges');
   const withdrawalJws = (body: Record<string, unknown>, signer: Signer = SERVICE.signer): Promise<string> =>
     signed(body, signer, CONSENT_WITHDRAWAL_TYP, 'withdrawals');
+
+  /**
+   * The consent pass a service hands its logged-in user: for request `id` and
+   * `userId`, signed by `signer`, living `ttlSeconds` (claims overridable).
+   */
+  const passJws = (id: string, options: { userId?: string; signer?: Signer; ttlSeconds?: number; claims?: Record<string, unknown> } = {}): Promise<string> =>
+    signRequest(
+      { consentRequestId: id, serviceUserId: options.userId ?? 'user-1', exp: Math.floor(now / 1000) + (options.ttlSeconds ?? 60), ...options.claims },
+      options.signer ?? SERVICE.signer,
+      CONSENT_PASS_TYP,
+      `${API}/consent/${id}`,
+      now,
+    );
+  /** The page as the user's browser opens it from the service's redirect: with a pass for `userId`. */
+  /** The pass request `id`'s own service would sign for `userId` after its login. */
+  const passFor = async (id: string, userId = 'user-1'): Promise<string> => {
+    const serviceDid = (await repo.findRequest(id))?.serviceDid;
+    const signer = [SERVICE, OTHER_SERVICE, STRANGER_SERVICE].find((service) => service.did === serviceDid)?.signer ?? SERVICE.signer;
+    return passJws(id, { userId, signer });
+  };
+  const openPage = async (id: string, userId = 'user-1'): Promise<Extract<ConsentPageOpening, { kind: 'page' }>> => {
+    const opened = await consent.openPage(id, { pass: await passFor(id, userId) });
+    if (opened.kind !== 'page') throw new Error('the consent page did not open with a pass');
+    return opened;
+  };
 
   /** Request, page, click: the approved consent, for the whole time the service asks unless `duration` says less. */
   const consentTo = async (body: Record<string, unknown> = {}, signer: Signer = SERVICE.signer, duration = 'window', scopes?: string[]) => {
     const created = await consent.createRequest(await requestJws(body, signer), 'req-create');
-    const page = await consent.openPage(created.id);
+    const page = await openPage(created.id, typeof body['serviceUserId'] === 'string' ? body['serviceUserId'] : 'user-1');
     const approved = await consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration, ...(scopes === undefined ? {} : { scopes }) }, 'req-approve');
     return { created, page, approved };
   };
@@ -161,7 +189,11 @@ export function consentWorld(options: WorldOptions = {}) {
     grant,
     requestJws,
     lookupJws,
+    challengeLookupJws,
     withdrawalJws,
+    passJws,
+    passFor,
+    openPage,
     consentTo,
     bitOf,
     advance: (seconds: number) => {

@@ -5,7 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { errorHandler } from '../../../src/middleware/errorHandler.js';
 import consentRoutes, { readCookie } from '../../../src/routes/consent/index.js';
-import { escapeHtml, renderConsentPage } from '../../../src/routes/consent/page.js';
+import { CONSENT_PAGE_CSP, escapeHtml, renderConsentPage } from '../../../src/routes/consent/page.js';
 import { CONSENT_PAGE_COOKIE } from '../../../src/services/consent/consent.service.js';
 import { AGENT, API, SERVICE, consentWorld, type ConsentWorld } from '../services/consent/harness.js';
 
@@ -17,7 +17,10 @@ afterEach(async () => {
   app = undefined;
 });
 
+let served: ConsentWorld;
+
 async function serve(world: ConsentWorld, secureCookie?: boolean): Promise<FastifyInstance> {
+  served = world;
   app = Fastify();
   app.setErrorHandler(errorHandler);
   await app.register(consentRoutes, { consent: world.consent, userKeys: world.userKeys, adminApiKey: ADMIN, ...(secureCookie === undefined ? {} : { secureCookie }) });
@@ -32,12 +35,16 @@ const form = (fields: Record<string, string | string[]>): string => {
 };
 const FORM = { 'content-type': 'application/x-www-form-urlencoded' };
 
-async function openPage(server: FastifyInstance, id: string) {
-  const page = await server.inject({ method: 'GET', url: `/consent/${id}` });
-  const cookie = String(page.headers['set-cookie']).split(';')[0]!;
+/** The browser arriving from the service's redirect: the pass starts the session, then the clean page loads with its cookie. */
+async function openPage(server: FastifyInstance, id: string, userId = 'user-1') {
+  const arrival = await server.inject({ method: 'GET', url: `/consent/${id}?pass=${encodeURIComponent(await served.passFor(id, userId))}` });
+  expect(arrival.statusCode).toBe(303);
+  expect(arrival.headers.location).toBe(`/consent/${id}`);
+  const cookie = String(arrival.headers['set-cookie']).split(';')[0]!;
+  const page = await server.inject({ method: 'GET', url: `/consent/${id}`, headers: { cookie } });
   const token = /name="pageToken" value="([^"]+)"/.exec(page.body)![1]!;
   const digest = /name="grantDigest" value="([^"]+)"/.exec(page.body)![1]!;
-  return { page, cookie, token, digest };
+  return { arrival, page, cookie, token, digest };
 }
 
 describe('consent routes', () => {
@@ -48,13 +55,15 @@ describe('consent routes', () => {
     expect(created.statusCode).toBe(201);
     const { id, authorizationUrl } = created.json() as { id: string; authorizationUrl: string };
     expect(authorizationUrl).toBe(`${API}/consent/${id}`);
-    const { page, cookie, token, digest } = await openPage(server, id);
+    const { arrival, page, cookie, token, digest } = await openPage(server, id);
     expect(page.statusCode).toBe(200);
     expect(page.headers['content-type']).toMatch(/text\/html/);
     expect(page.headers['content-security-policy']).toMatch(/frame-ancestors 'none'/);
     expect(page.headers['x-frame-options']).toBe('DENY');
     expect(page.headers['cache-control']).toBe('no-store');
-    expect(page.headers['set-cookie']).toMatch(new RegExp(`^${CONSENT_PAGE_COOKIE}=.+; Path=/consent/${id}; HttpOnly; SameSite=Strict$`));
+    expect(arrival.headers['set-cookie']).toMatch(new RegExp(`^${CONSENT_PAGE_COOKIE}=.+; Path=/consent/${id}; HttpOnly; SameSite=Lax$`));
+    // The page itself sets no new session: the reload keeps the one the pass started.
+    expect(page.headers['set-cookie']).toBeUndefined();
     expect(page.body).toContain('Shop &lt;b&gt;&amp;&lt;/b&gt;');
     // Each scope asked for is a box, ticked to start with, that belongs to the Allow form.
     expect(page.body).toContain('<input type="checkbox" name="scope" value="orders:read" form="consent-approve-form" checked data-testid="consent-scope-orders:read"> <code>orders:read</code>');
@@ -123,8 +132,9 @@ describe('consent routes', () => {
     const world = consentWorld();
     const server = await serve(world, true);
     const { id } = (await server.inject({ method: 'POST', url: '/v1/consent/requests', payload: { request: await world.requestJws({}) } })).json() as { id: string };
-    const { page, cookie, token, digest } = await openPage(server, id);
-    expect(page.headers['set-cookie']).toMatch(/; Secure$/);
+    const { arrival, page, cookie, token, digest } = await openPage(server, id);
+    expect(arrival.headers['set-cookie']).toMatch(/; Secure$/);
+    void page;
     // An API call with no cookie (what a service or script could send).
     const noCookie = await server.inject({ method: 'POST', url: `/consent/${id}/approve`, headers: FORM, payload: form({ pageToken: token, grantDigest: digest, duration: '1h', scope: 'orders:read' }) });
     expect(noCookie.statusCode).toBe(403);
@@ -194,6 +204,44 @@ describe('consent routes', () => {
     expect((await app.inject({ method: 'POST', url: '/v1/consent/keys/shred', headers: { 'x-admin-api-key': ADMIN } })).statusCode).toBe(403);
   });
 
+  it('without a pass, the page says to start at the service (a link when it gave a return URL); a bad pass is refused', async () => {
+    const world = consentWorld();
+    const server = await serve(world);
+    const { id } = (await server.inject({ method: 'POST', url: '/v1/consent/requests', payload: { request: await world.requestJws({ returnUrl: 'https://shop.example/agent?a=1&b=2' }) } })).json() as { id: string };
+
+    const bare = await server.inject({ method: 'GET', url: `/consent/${id}` });
+    expect(bare.statusCode).toBe(403);
+    expect(bare.headers['set-cookie']).toBeUndefined();
+    expect(bare.headers['content-security-policy']).toBe(CONSENT_PAGE_CSP);
+    expect(bare.body).toContain('data-testid="consent-start-at-service"');
+    expect(bare.body).toContain('Start at Shop');
+    expect(bare.body).toContain('href="https://shop.example/agent?a=1&amp;b=2"');
+    expect(bare.body).not.toContain('pageToken');
+
+    const forged = await server.inject({ method: 'GET', url: `/consent/${id}?pass=${encodeURIComponent(await world.passJws(id, { userId: 'user-2' }))}` });
+    expect(forged.statusCode).toBe(403);
+    expect(forged.body).toContain('consent-error-CONSENT_PASS_INVALID');
+    expect(forged.headers['set-cookie']).toBeUndefined();
+
+    const { id: plain } = (await server.inject({ method: 'POST', url: '/v1/consent/requests', payload: { request: await world.requestJws({}) } })).json() as { id: string };
+    expect((await server.inject({ method: 'GET', url: `/consent/${plain}` })).body).not.toContain('consent-start-link');
+  });
+
+  it("answers an agent's signed lookup of the request made for its challenge", async () => {
+    const world = consentWorld();
+    const server = await serve(world);
+    const ref = 'start-route-0123456789';
+    const ask = async () => server.inject({ method: 'POST', url: '/v1/consent/challenges', payload: { request: await world.challengeLookupJws({ serviceDid: SERVICE.did, challengeRef: ref }) } });
+
+    expect((await ask()).statusCode).toBe(404);
+    const created = (await server.inject({ method: 'POST', url: '/v1/consent/requests', payload: { request: await world.requestJws({ challengeRef: ref }) } })).json() as { id: string };
+    const found = await ask();
+    expect(found.statusCode).toBe(200);
+    expect(found.headers['cache-control']).toBe('no-store');
+    expect(found.json()).toMatchObject({ id: created.id, status: 'pending' });
+    expect((await server.inject({ method: 'POST', url: '/v1/consent/challenges', payload: {} })).statusCode).toBe(400);
+  });
+
   it('reads one cookie from a Cookie header', () => {
     expect(readCookie(undefined, 'a')).toBeUndefined();
     expect(readCookie('x=1; a=two%20words; b=3', 'a')).toBe('two words');
@@ -205,7 +253,7 @@ describe('consent routes', () => {
   it('renders a logo only when the service gave one', async () => {
     const world = consentWorld();
     const created = await world.consent.createRequest(await world.requestJws({ display: { logoUrl: 'https://shop.example/l.png?a=1&b="2"' } }), 'r');
-    const page = await world.consent.openPage(created.id);
+    const page = await world.openPage(created.id);
     expect(renderConsentPage(page, '/consent/x')).toContain('<img src="https://shop.example/l.png?a=1&amp;b=&quot;2&quot;"');
     expect(escapeHtml(`'`)).toBe('&#39;');
     expect(SERVICE.did).toContain('did:web');

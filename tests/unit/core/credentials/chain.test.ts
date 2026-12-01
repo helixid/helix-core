@@ -1,6 +1,6 @@
 // Copyright 2026 DgVerse LLP
 // KYA-OS story F-1: the delegation chain evaluator, attenuation invariants and the three-way intersection.
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   EnvSigner,
   MAX_DELEGATION_DEPTH,
@@ -133,7 +133,16 @@ describe('evaluateDelegationChain', () => {
 
   it('reads the clock from the wall when none is injected', async () => {
     const hops = await chain();
-    expect(evaluateDelegationChain(hops).ok).toBe(true);
+    // The system clock, fixed: inside the chain's window, then past its end (2026-12-01).
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-06-01T00:00:00.000Z'));
+      expect(evaluateDelegationChain(hops).ok).toBe(true);
+      vi.setSystemTime(new Date('2026-12-02T00:00:00.000Z'));
+      expect(evaluateDelegationChain(hops)).toMatchObject({ ok: false, code: 'delegation_expired' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

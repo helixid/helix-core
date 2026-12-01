@@ -23,12 +23,21 @@
  *   reads grants given to it (naming a `requestId`, `serviceDid` and
  *   `serviceUserId`, or nothing for all of them); a service reads the grants
  *   its user `serviceUserId` gave at it.
+ * - `POST /v1/consent/challenges` `{request}`: an agent's signed lookup (typ
+ *   `helix-consent-lookup+jwt`, `{serviceDid, challengeRef}`) of the consent
+ *   request a service made for the challenge the agent was given; answers as
+ *   `GET /v1/consent/requests/:id` does, or 404 until the user has started.
  * - `POST /v1/consent/withdrawals` `{request}`: a withdrawal signed by the
  *   service, or by the agent the grant was given to (typ
  *   `helix-consent-withdrawal+jwt`); 200 `{consentId, userDid, revoked}`.
  * - `POST /v1/consent/keys/shred` (admin key): runs the
  *   `shredExpiredUserKeys` job now; 200 `{shredded}`.
- * - `GET /consent/:id`: the consent page (HTML), which sets the page session.
+ * - `GET /consent/:id?pass=<jws>`: the consent page (HTML). It opens only with
+ *   a consent pass the request's service signed after logging its user in
+ *   (typ `helix-consent-pass+jwt`); the pass starts the page session (a
+ *   cookie) and the route redirects to the same page without it. A reload
+ *   with that cookie shows the page again; anything else says to start at
+ *   the service.
  * - `POST /consent/:id/approve` and `/deny` (form posts from that page only:
  *   the page-session cookie and form token must match; `approve` also names
  *   how long, `duration`, and each scope left ticked, `scope`). Nothing else can make Helix sign as a user.
@@ -38,7 +47,7 @@ import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import { AdminAuthRequiredError, HelixError } from '../../core/index.js';
 import { CONSENT_PAGE_COOKIE, type ConsentService } from '../../services/consent/consent.service.js';
 import type { UserKeyService } from '../../services/consent/user-key.service.js';
-import { CONSENT_PAGE_CSP, renderConsentOutcome, renderConsentPage } from './page.js';
+import { CONSENT_PAGE_CSP, renderConsentOutcome, renderConsentPage, renderStartAtService } from './page.js';
 
 export interface ConsentRouteOptions {
   consent: ConsentService;
@@ -111,6 +120,11 @@ const consentRoutes: FastifyPluginAsync<ConsentRouteOptions> = async (fastify, o
     return reply.header('cache-control', 'no-store').send(await consent.findGrants(body.request));
   });
 
+  fastify.post('/v1/consent/challenges', { schema: { body: SIGNED_BODY } }, async (request, reply) => {
+    const body = request.body as { request: string };
+    return reply.header('cache-control', 'no-store').send(await consent.findChallengeRequest(body.request));
+  });
+
   fastify.post('/v1/consent/withdrawals', { schema: { body: SIGNED_BODY } }, async (request, reply) => {
     const body = request.body as { request: string };
     return reply.send(await consent.withdrawConsent(body.request, request.id));
@@ -149,10 +163,18 @@ const consentRoutes: FastifyPluginAsync<ConsentRouteOptions> = async (fastify, o
 
   fastify.get('/consent/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
+    const { pass } = (request.query ?? {}) as { pass?: unknown };
+    const path = `/consent/${encodeURIComponent(id)}`;
     try {
-      const page = await consent.openPage(id);
-      const cookie = `${CONSENT_PAGE_COOKIE}=${encodeURIComponent(page.pageToken)}; Path=/consent/${encodeURIComponent(id)}; HttpOnly; SameSite=Strict${secure ? '; Secure' : ''}`;
-      return pageHeaders(reply).header('set-cookie', cookie).send(renderConsentPage(page, `/consent/${encodeURIComponent(id)}`));
+      const opened = await consent.openPage(id, { pass, cookieToken: readCookie(request.headers.cookie, CONSENT_PAGE_COOKIE) });
+      if (opened.kind === 'start-at-service') return pageHeaders(reply).code(403).send(renderStartAtService(opened.serviceName, opened.returnUrl));
+      if (opened.started) {
+        // The pass is spent: keep it out of the address bar and the history; the cookie carries the session from here.
+        // Lax, so the cookie travels on this redirect, which follows a cross-site one from the service.
+        const cookie = `${CONSENT_PAGE_COOKIE}=${encodeURIComponent(opened.pageToken)}; Path=${path}; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`;
+        return reply.header('set-cookie', cookie).header('cache-control', 'no-store').header('referrer-policy', 'no-referrer').redirect(path, 303);
+      }
+      return pageHeaders(reply).send(renderConsentPage(opened, path));
     } catch (error) {
       return failed(reply, error);
     }

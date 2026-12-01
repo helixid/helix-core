@@ -69,9 +69,21 @@ export interface ConsentRequestRow {
   decidedAt: Date | null;
   /** The id of the grant the user signed, once approved. */
   consentId: string | null;
+  /**
+   * SHA-256 of the challenge's start reference the service sent, so the agent
+   * that got that challenge can ask about this request; null for a request
+   * made without one.
+   */
+  challengeRefHash: string | null;
+  /**
+   * The agent's own label for the person it acts for, filed when the agent
+   * picked up the grant this request led to: a SHA-256 salted with the agent's
+   * DID, so equal labels at different agents never match. Null until filed.
+   */
+  agentLabelHash: string | null;
 }
 
-export type NewConsentRequest = Omit<ConsentRequestRow, 'createdAt' | 'decidedAt' | 'consentId' | 'pageTokenHash' | 'status'>;
+export type NewConsentRequest = Omit<ConsentRequestRow, 'createdAt' | 'decidedAt' | 'consentId' | 'pageTokenHash' | 'status' | 'agentLabelHash'>;
 export type ConsentRequestPatch = Partial<Pick<ConsentRequestRow, 'status' | 'pageTokenHash' | 'decidedAt' | 'consentId'>>;
 
 export interface UserKeyRow {
@@ -110,6 +122,21 @@ export class ConsentRepository {
   /** Compare-and-set: applies `patch` only while the request is still `from`; null when it moved first. */
   transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null> {
     return this.driver.transitionRequest(id, from, patch);
+  }
+
+  /** The newest request `serviceDid` made for `agentDid` under the challenge whose start reference hashes to `challengeRefHash`. */
+  findRequestByChallenge(serviceDid: string, agentDid: string, challengeRefHash: string): Promise<ConsentRequestRow | null> {
+    return this.driver.findRequestByChallenge(serviceDid, agentDid, challengeRefHash);
+  }
+
+  /** Files the agent's label on request `id` once: false when it already carries one (it is never changed). */
+  fileAgentLabel(id: string, agentLabelHash: string): Promise<boolean> {
+    return this.driver.fileAgentLabel(id, agentLabelHash);
+  }
+
+  /** The approved requests `serviceDid` made for `agentDid` that the agent filed under `agentLabelHash`, newest first. */
+  listLabelledRequests(serviceDid: string, agentDid: string, agentLabelHash: string): Promise<ConsentRequestRow[]> {
+    return this.driver.listLabelledRequests(serviceDid, agentDid, agentLabelHash);
   }
 
   /** Whether any consent request ever named `agentDid` (its card then leaves `responsibleParty` out). */

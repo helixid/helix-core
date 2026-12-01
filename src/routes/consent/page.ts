@@ -98,6 +98,20 @@ export function renderConsentPage(page: ConsentPage, actionBase: string): string
   );
 }
 
+/**
+ * The page without a pass: only the service knows who its user is, so consent
+ * starts there (it logs the user in and sends them back here).
+ */
+export function renderStartAtService(serviceName: string, returnUrl: string | null): string {
+  const link = returnUrl === null ? '' : `<p><a href="${escapeHtml(returnUrl)}" data-testid="consent-start-link">Go to ${escapeHtml(serviceName)}</a></p>`;
+  return shell(
+    'Start at the service',
+    `<h1 data-testid="consent-start-at-service">Start at ${escapeHtml(serviceName)}</h1>` +
+      `<p>This page opens from ${escapeHtml(serviceName)}, after you sign in there. Go back to the agent or to ${escapeHtml(serviceName)} and follow its link again.</p>` +
+      link,
+  );
+}
+
 export function renderConsentOutcome(title: string, message: string, testId: string): string {
   return shell(title, `<h1 data-testid="${escapeHtml(testId)}">${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p>`);
 }

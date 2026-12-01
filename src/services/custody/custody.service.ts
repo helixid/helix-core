@@ -207,6 +207,12 @@ export interface CustodyServiceOptions {
   /** The origin Helix-hosted documents are reachable at, when it is not `https://<host>`. */
   publicOrigin?: string | undefined;
   /**
+   * This Helix's API base URL, named in every service's DID document (`#helix`,
+   * type `HelixIdService`) so an agent can check the Helix a service's consent
+   * challenge names. Default: `publicOrigin`, else `https://<host>`.
+   */
+  helixApiUrl?: string | undefined;
+  /**
    * Every agent's DID document names a top-level `controller`, and that DID
    * signs the agent's capability attestations (Harish, 2026-11-28). On: the controller is the agent's account DID, the
    * owner DID the account system sets when the agent is created
@@ -449,6 +455,9 @@ function readRequestedDomains(value: unknown): string[] | null {
   }
   return domains.length > 0 ? domains : null;
 }
+
+/** The DID document service type naming the Helix a service is enrolled with (its consent requests go there). */
+export const HELIX_ID_SERVICE_TYPE = 'HelixIdService';
 
 /** The DID document's `#domain-N` LinkedDomains entries, as DIDService.createDID writes them. */
 function domainServices(domains: readonly string[] | null): { id: string; type: 'LinkedDomains'; serviceEndpoint: string }[] {
@@ -1260,6 +1269,16 @@ export class CustodyService implements CustodialKeys {
     return record;
   }
 
+  /**
+   * The service entry naming this Helix, on every service's DID document: the
+   * Helix its consent requests go to. An agent accepts a challenge's Helix only
+   * when the service's DID document names it here (or the DID is hosted there).
+   */
+  private helixService(): { id: string; type: typeof HELIX_ID_SERVICE_TYPE; serviceEndpoint: string } {
+    const url = (this.options.helixApiUrl ?? this.options.publicOrigin ?? `https://${this.options.host}`).replace(/\/+$/, '');
+    return { id: '#helix', type: HELIX_ID_SERVICE_TYPE, serviceEndpoint: url };
+  }
+
   private urlsFor(did: string, didHosting: DidHostingMode): { didDocument: string; card: string } {
     if (didHosting === 'helix') return hostedUrls(did, this.options.publicOrigin);
     return { didDocument: didWebDocumentUrl(did), card: didWebCardUrl(did) };
@@ -1413,7 +1432,7 @@ export class CustodyService implements CustodialKeys {
         publicKeyJwk: current!.publicKeyJwk,
         kid: current!.kid,
         alsoKnownAs: [didKeyFromPublicKey(currentBytes)],
-        service: domainServices(record.requestedDomains),
+        service: [...domainServices(record.requestedDomains), ...(record.subjectType === 'service' ? [this.helixService()] : [])],
         cardServiceEndpoint: urls.card,
       }),
       others,
