@@ -24,6 +24,8 @@ export interface ConsentStorageDriver {
   createRequest(row: NewConsentRequest): Promise<ConsentRequestRow>;
   findRequest(id: string): Promise<ConsentRequestRow | null>;
   findRequestByChallenge(serviceDid: string, agentDid: string, challengeRefHash: string): Promise<ConsentRequestRow | null>;
+  fileAgentLabel(id: string, agentLabelHash: string): Promise<boolean>;
+  listLabelledRequests(serviceDid: string, agentDid: string, agentLabelHash: string): Promise<ConsentRequestRow[]>;
   transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null>;
   hasRequestForAgent(agentDid: string): Promise<boolean>;
   expireRequests(now: Date): Promise<number>;
@@ -51,7 +53,7 @@ export class InMemoryConsentStorageDriver implements ConsentStorageDriver {
 
   async createRequest(row: NewConsentRequest): Promise<ConsentRequestRow> {
     if (this.requests.has(row.id)) throw new Error(`consent request already exists: ${row.id}`);
-    const stored: ConsentRequestRow = structuredClone({ ...row, status: 'pending', pageTokenHash: null, createdAt: this.now(), decidedAt: null, consentId: null });
+    const stored: ConsentRequestRow = structuredClone({ ...row, status: 'pending', pageTokenHash: null, createdAt: this.now(), decidedAt: null, consentId: null, agentLabelHash: null });
     this.requests.set(row.id, stored);
     return structuredClone(stored);
   }
@@ -67,6 +69,21 @@ export class InMemoryConsentStorageDriver implements ConsentStorageDriver {
       .sort(byCreated)
       .at(-1);
     return newest ? structuredClone(newest) : null;
+  }
+
+  async fileAgentLabel(id: string, agentLabelHash: string): Promise<boolean> {
+    const row = this.requests.get(id);
+    if (!row || row.agentLabelHash !== null) return false;
+    this.requests.set(id, { ...row, agentLabelHash });
+    return true;
+  }
+
+  async listLabelledRequests(serviceDid: string, agentDid: string, agentLabelHash: string): Promise<ConsentRequestRow[]> {
+    return [...this.requests.values()]
+      .filter((row) => row.serviceDid === serviceDid && row.agentDid === agentDid && row.agentLabelHash === agentLabelHash && row.status === 'approved')
+      .sort(byCreated)
+      .reverse()
+      .map((row) => structuredClone(row));
   }
 
   async transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null> {
@@ -142,6 +159,7 @@ function requestFromPrisma(value: unknown): ConsentRequestRow | null {
     ...(row as unknown as ConsentRequestRow),
     display: (row['display'] ?? null) as ConsentRequestRow['display'],
     challengeRefHash: (row['challengeRefHash'] ?? null) as string | null,
+    agentLabelHash: (row['agentLabelHash'] ?? null) as string | null,
   };
 }
 
@@ -169,6 +187,15 @@ export class PrismaConsentStorageDriver implements ConsentStorageDriver {
     return requestFromPrisma(
       await this.db.consentRequest.findFirst({ where: { serviceDid, agentDid, challengeRefHash }, orderBy: { createdAt: 'desc' } }),
     );
+  }
+
+  async fileAgentLabel(id: string, agentLabelHash: string): Promise<boolean> {
+    return (await this.db.consentRequest.updateMany({ where: { id, agentLabelHash: null }, data: { agentLabelHash } })).count === 1;
+  }
+
+  async listLabelledRequests(serviceDid: string, agentDid: string, agentLabelHash: string): Promise<ConsentRequestRow[]> {
+    const rows = await this.db.consentRequest.findMany({ where: { serviceDid, agentDid, agentLabelHash, status: 'approved' }, orderBy: { createdAt: 'desc' } });
+    return rows.map((row) => requestFromPrisma(row)!);
   }
 
   async transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null> {
@@ -229,7 +256,8 @@ CREATE TABLE IF NOT EXISTS consent_requests (
   created_at TEXT NOT NULL,
   decided_at TEXT,
   consent_id TEXT,
-  challenge_ref_hash TEXT
+  challenge_ref_hash TEXT,
+  agent_label_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_consent_requests_agent ON consent_requests(agent_did);
 CREATE TABLE IF NOT EXISTS user_keys (
@@ -290,6 +318,7 @@ function requestFromSqlite(row: SqliteRow | undefined): ConsentRequestRow | null
     decidedAt: date(row['decided_at']),
     consentId: (row['consent_id'] as string | null) ?? null,
     challengeRefHash: (row['challenge_ref_hash'] as string | null) ?? null,
+    agentLabelHash: (row['agent_label_hash'] as string | null) ?? null,
   };
 }
 
@@ -331,6 +360,7 @@ export class SqliteConsentStorageDriver implements ConsentStorageDriver {
     // A database made before requests carried a challenge reference gets the column.
     const columns = new Set(this.sqlite.query<{ name: string }>('PRAGMA table_info(consent_requests)').map((column) => column.name));
     if (!columns.has('challenge_ref_hash')) this.sqlite.execute('ALTER TABLE consent_requests ADD COLUMN challenge_ref_hash TEXT');
+    if (!columns.has('agent_label_hash')) this.sqlite.execute('ALTER TABLE consent_requests ADD COLUMN agent_label_hash TEXT');
     this.sqlite.execute('CREATE INDEX IF NOT EXISTS idx_consent_requests_challenge ON consent_requests(service_did, challenge_ref_hash)');
   }
 
@@ -349,6 +379,22 @@ export class SqliteConsentStorageDriver implements ConsentStorageDriver {
 
   async findRequest(id: string): Promise<ConsentRequestRow | null> {
     return requestFromSqlite(this.sqlite.query<SqliteRow>(`SELECT * FROM consent_requests WHERE id = ${sqliteLiteral(id)} LIMIT 1`)[0]);
+  }
+
+  async fileAgentLabel(id: string, agentLabelHash: string): Promise<boolean> {
+    return (
+      this.sqlite.run(`UPDATE consent_requests SET agent_label_hash = ${sqliteLiteral(agentLabelHash)} WHERE id = ${sqliteLiteral(id)} AND agent_label_hash IS NULL`)
+        .changes === 1
+    );
+  }
+
+  async listLabelledRequests(serviceDid: string, agentDid: string, agentLabelHash: string): Promise<ConsentRequestRow[]> {
+    return this.sqlite
+      .query<SqliteRow>(
+        `SELECT * FROM consent_requests WHERE service_did = ${sqliteLiteral(serviceDid)} AND agent_did = ${sqliteLiteral(agentDid)}
+         AND agent_label_hash = ${sqliteLiteral(agentLabelHash)} AND status = 'approved' ORDER BY created_at DESC`,
+      )
+      .map((row) => requestFromSqlite(row)!);
   }
 
   async findRequestByChallenge(serviceDid: string, agentDid: string, challengeRefHash: string): Promise<ConsentRequestRow | null> {

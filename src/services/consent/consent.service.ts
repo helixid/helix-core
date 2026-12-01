@@ -194,6 +194,15 @@ export const CONSENT_WITHDRAWN_REASON = 'consent_withdrawn';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
 const sha256 = (value: string): string => createHash('sha256').update(value).digest('hex');
+
+/** The agent's label for a person, as Helix keeps it: salted with the agent's DID, so equal labels at two agents differ. */
+const agentLabelHash = (agentDid: string, label: string): string => sha256(`${agentDid}\u0000${label}`);
+
+function readAgentLabel(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256) invalid("forUser must be the agent's own label for the person (1 to 256 characters)");
+  return value as string;
+}
 const seconds = (date: Date): number => Math.floor(date.getTime() / 1000);
 
 function reportAuditFailure(error: unknown): void {
@@ -434,15 +443,22 @@ export class ConsentService {
    * state, as `result` gives it: pending, approved with the grant, denied or
    * expired. Not found until the user has logged in at the service and the
    * service asked Helix; only the agent the request names may read it.
+   *
+   * With `forUser`, the agent's own label for the person it acts for, an
+   * approved request is filed under it (once; a salted hash): after a restart
+   * the agent reads its live grants back by that label (`findGrants`).
    */
   async findChallengeRequest(jws: unknown): Promise<ConsentRequestResult> {
     const claims = await this.#verify(jws, CONSENT_LOOKUP_TYP, this.audiences.challenges);
     const { serviceDid, challengeRef } = claims;
     if (typeof serviceDid !== 'string' || !serviceDid.startsWith('did:')) invalid('serviceDid must be the service DID');
     if (typeof challengeRef !== 'string' || challengeRef.length < 16 || challengeRef.length > 200) invalid("challengeRef must be the challenge's start reference");
+    const label = readAgentLabel(claims['forUser']);
     const request = await this.#options.repo.findRequestByChallenge(serviceDid as string, claims.iss, sha256(challengeRef as string));
     if (!request) throw new HelixError(ErrorCode.CONSENT_REQUEST_NOT_FOUND, 'No consent request for this challenge yet', 404);
-    return this.result(request.id);
+    const result = await this.result(request.id);
+    if (label !== undefined && result.status === 'approved') await this.#options.repo.fileAgentLabel(request.id, agentLabelHash(claims.iss, label));
+    return result;
   }
 
   async #pending(id: string): Promise<ConsentRequestRow> {
@@ -669,6 +685,19 @@ export class ConsentService {
       if (requestId !== undefined || (serviceDid !== undefined && serviceDid !== claims.iss)) invalid('a service reads the grants given at itself: name serviceUserId, and agentDid to narrow');
       if (agentDid !== undefined && (typeof agentDid !== 'string' || !agentDid.startsWith('did:'))) invalid('agentDid must be an agent DID');
       return { grants: await this.#userGrants(claims.iss, serviceUserRefOf(claims.iss, userId()), agentDid as string | undefined) };
+    }
+    const label = readAgentLabel(claims['forUser']);
+    if (label !== undefined) {
+      // The agent's own filing: its live grants at `serviceDid` it filed under this label when it picked them up.
+      if (typeof serviceDid !== 'string' || !serviceDid.startsWith('did:')) invalid('serviceDid must be the service DID: grants are filed per service');
+      const filed = new Set(
+        (await this.#options.repo.listLabelledRequests(serviceDid as string, claims.iss, agentLabelHash(claims.iss, label))).map((row) => row.consentId).filter((id): id is string => id !== null),
+      );
+      if (filed.size === 0) return { grants: [] };
+      const given = (await this.#options.credentials.grantsGivenTo(claims.iss)).filter(
+        (grant) => filed.has(grant.credential.id) && grant.credential.credentialSubject.invocationTarget === serviceDid,
+      );
+      return { grants: this.#live(given) };
     }
     if (requestId !== undefined) {
       if (typeof requestId !== 'string' || requestId.length === 0) invalid('requestId must name a consent request');

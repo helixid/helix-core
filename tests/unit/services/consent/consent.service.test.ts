@@ -269,6 +269,55 @@ describe("the agent finds the request made for its challenge; a live grant is re
   });
 });
 
+describe("the agent's grants come back after a restart: filed under its own label at Helix", () => {
+  const lookup = async (world: ConsentWorld, body: Record<string, unknown>, signer = AGENT.signer) => (await world.consent.findGrants(await world.lookupJws(body, signer))).grants.map((grant) => grant.id);
+  const pickUp = async (world: ConsentWorld, ref: string, forUser?: string, signer = AGENT.signer) =>
+    world.consent.findChallengeRequest(await world.challengeLookupJws({ serviceDid: SERVICE.did, challengeRef: ref, ...(forUser === undefined ? {} : { forUser }) }, signer));
+
+  it('files the label when the agent picks up an approved grant, and gives back only its live grants filed under that label', async () => {
+    const world = consentWorld();
+    const ref = 'start-label-000000000001';
+    const created = await world.consent.createRequest(await world.requestJws({ challengeRef: ref }), 'r');
+    // Pending: nothing is filed yet.
+    await pickUp(world, ref, 'traveller-ada');
+    expect(await lookup(world, { serviceDid: SERVICE.did, forUser: 'traveller-ada' })).toEqual([]);
+    const page = await world.openPage(created.id);
+    const approved = await world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration: 'window' }, 'r');
+    expect(await pickUp(world, ref, 'traveller-ada')).toMatchObject({ status: 'approved', consentId: approved.consentId });
+
+    expect(await lookup(world, { serviceDid: SERVICE.did, forUser: 'traveller-ada' })).toEqual([approved.consentId]);
+    // Another label, another service, or another agent with the same label: nothing.
+    expect(await lookup(world, { serviceDid: SERVICE.did, forUser: 'traveller-grace' })).toEqual([]);
+    expect(await lookup(world, { serviceDid: OTHER_SERVICE.did, forUser: 'traveller-ada' })).toEqual([]);
+    expect(await lookup(world, { serviceDid: SERVICE.did, forUser: 'traveller-ada' }, OTHER_AGENT.signer)).toEqual([]);
+    // Filed once: picking it up under another label does not move it.
+    await pickUp(world, ref, 'traveller-grace');
+    expect(await lookup(world, { serviceDid: SERVICE.did, forUser: 'traveller-grace' })).toEqual([]);
+    // Withdrawn: no longer given back.
+    await world.consent.withdrawConsent(await world.withdrawalJws({ consentId: approved.consentId }), 'r');
+    expect(await lookup(world, { serviceDid: SERVICE.did, forUser: 'traveller-ada' })).toEqual([]);
+  });
+
+  it('never gives back a grant nobody filed under a label, and files a reused grant under the label too', async () => {
+    const world = consentWorld();
+    const unlabelled = await world.consentTo();
+    expect(await lookup(world, { serviceDid: SERVICE.did, forUser: 'traveller-ada' })).toEqual([]);
+
+    // The user's live grant answers a new request at once; the agent picks it up and files it.
+    const ref = 'start-label-000000000002';
+    await world.consent.createRequest(await world.requestJws({ challengeRef: ref, reuseLiveGrant: true }), 'r');
+    await pickUp(world, ref, 'traveller-ada');
+    expect(await lookup(world, { serviceDid: SERVICE.did, forUser: 'traveller-ada' })).toEqual([unlabelled.approved.consentId]);
+  });
+
+  it('refuses a label that is not one, or a labelled lookup with no service', async () => {
+    const world = consentWorld();
+    expect((await refusal(world.consent.findGrants(await world.lookupJws({ forUser: 'ada' })))).message).toMatch(/serviceDid/);
+    expect((await refusal(world.consent.findGrants(await world.lookupJws({ serviceDid: SERVICE.did, forUser: '' })))).message).toMatch(/forUser/);
+    expect((await refusal(pickUp(world, 'start-label-000000000003', 'x'.repeat(257))))).toBeInstanceOf(HelixError);
+  });
+});
+
 describe('the page opens only from the service, after its login: the consent pass', () => {
   it('without a pass or a page session, the page says to start at the service, and signs nothing', async () => {
     const world = consentWorld();

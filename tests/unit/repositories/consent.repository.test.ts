@@ -137,6 +137,27 @@ describe.each(backends)('consent repository (%s)', (_name, make) => {
     expect((await repo.findRequest('r-new'))?.challengeRefHash).toBe('sha-1');
   });
 
+  it("files the agent's label on a request once, and lists the approved ones filed under it, newest first", async () => {
+    const repo = make();
+    await repo.createRequest(request('r-a'));
+    await repo.createRequest(request('r-b'));
+    await repo.createRequest(request('r-pending'));
+    await repo.createRequest(request('r-other', { agentDid: 'did:web:a:agents:2' }));
+    for (const id of ['r-a', 'r-b', 'r-other']) await repo.transitionRequest(id, 'pending', { status: 'approved', consentId: `grant-${id}` });
+
+    expect(await repo.fileAgentLabel('r-a', 'label-1')).toBe(true);
+    expect(await repo.fileAgentLabel('r-a', 'label-2')).toBe(false);
+    expect(await repo.fileAgentLabel('r-missing', 'label-1')).toBe(false);
+    await repo.fileAgentLabel('r-b', 'label-1');
+    await repo.fileAgentLabel('r-pending', 'label-1');
+    await repo.fileAgentLabel('r-other', 'label-1');
+
+    expect((await repo.listLabelledRequests('did:web:s:services:1', 'did:web:a:agents:1', 'label-1')).map((row) => row.id)).toEqual(['r-b', 'r-a']);
+    expect((await repo.findRequest('r-a'))?.agentLabelHash).toBe('label-1');
+    expect(await repo.listLabelledRequests('did:web:s:services:1', 'did:web:a:agents:1', 'label-2')).toEqual([]);
+    expect(await repo.listLabelledRequests('did:web:s:services:2', 'did:web:a:agents:1', 'label-1')).toEqual([]);
+  });
+
   it('marks expired the requests nobody answered in time, and deletes none', async () => {
     const repo = make();
     await repo.createRequest(request('old', { expiresAt: new Date('2026-12-01T00:00:00Z') }));
@@ -194,6 +215,7 @@ describe('consent storage drivers', () => {
     // A row from before requests carried a challenge reference reads as none.
     await prisma.consentRequest.create({ data: { ...request('r10'), challengeRefHash: undefined } });
     expect((await driver.findRequest('r10'))?.challengeRefHash).toBeNull();
+    expect((await driver.findRequest('r10'))?.agentLabelHash).toBeNull();
   });
 
   it('gives a SQLite database made before challenge references the column, and keeps its rows', async () => {
@@ -208,6 +230,7 @@ describe('consent storage drivers', () => {
 
     const repo = new ConsentRepository(undefined, new SqliteStore(path));
     expect((await repo.findRequest('r-before'))?.challengeRefHash).toBeNull();
+    expect((await repo.findRequest('r-before'))?.agentLabelHash).toBeNull();
     await repo.createRequest(request('r-after', { challengeRefHash: 'sha-x' }));
     expect((await repo.findRequestByChallenge('did:web:s:services:1', 'did:web:a:agents:1', 'sha-x'))?.id).toBe('r-after');
     // Opening it again finds the column already there.
