@@ -227,6 +227,21 @@ describe('consent routes', () => {
     expect((await server.inject({ method: 'GET', url: `/consent/${plain}` })).body).not.toContain('consent-start-link');
   });
 
+  it("answers an agent's signed lookup of the request made for its challenge", async () => {
+    const world = consentWorld();
+    const server = await serve(world);
+    const ref = 'start-route-0123456789';
+    const ask = async () => server.inject({ method: 'POST', url: '/v1/consent/challenges', payload: { request: await world.challengeLookupJws({ serviceDid: SERVICE.did, challengeRef: ref }) } });
+
+    expect((await ask()).statusCode).toBe(404);
+    const created = (await server.inject({ method: 'POST', url: '/v1/consent/requests', payload: { request: await world.requestJws({ challengeRef: ref }) } })).json() as { id: string };
+    const found = await ask();
+    expect(found.statusCode).toBe(200);
+    expect(found.headers['cache-control']).toBe('no-store');
+    expect(found.json()).toMatchObject({ id: created.id, status: 'pending' });
+    expect((await server.inject({ method: 'POST', url: '/v1/consent/challenges', payload: {} })).statusCode).toBe(400);
+  });
+
   it('reads one cookie from a Cookie header', () => {
     expect(readCookie(undefined, 'a')).toBeUndefined();
     expect(readCookie('x=1; a=two%20words; b=3', 'a')).toBe('two words');

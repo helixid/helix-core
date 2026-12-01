@@ -23,6 +23,10 @@
  *   reads grants given to it (naming a `requestId`, `serviceDid` and
  *   `serviceUserId`, or nothing for all of them); a service reads the grants
  *   its user `serviceUserId` gave at it.
+ * - `POST /v1/consent/challenges` `{request}`: an agent's signed lookup (typ
+ *   `helix-consent-lookup+jwt`, `{serviceDid, challengeRef}`) of the consent
+ *   request a service made for the challenge the agent was given; answers as
+ *   `GET /v1/consent/requests/:id` does, or 404 until the user has started.
  * - `POST /v1/consent/withdrawals` `{request}`: a withdrawal signed by the
  *   service, or by the agent the grant was given to (typ
  *   `helix-consent-withdrawal+jwt`); 200 `{consentId, userDid, revoked}`.
@@ -114,6 +118,11 @@ const consentRoutes: FastifyPluginAsync<ConsentRouteOptions> = async (fastify, o
   fastify.post('/v1/consent/grants', { schema: { body: SIGNED_BODY } }, async (request, reply) => {
     const body = request.body as { request: string };
     return reply.header('cache-control', 'no-store').send(await consent.findGrants(body.request));
+  });
+
+  fastify.post('/v1/consent/challenges', { schema: { body: SIGNED_BODY } }, async (request, reply) => {
+    const body = request.body as { request: string };
+    return reply.header('cache-control', 'no-store').send(await consent.findChallengeRequest(body.request));
   });
 
   fastify.post('/v1/consent/withdrawals', { schema: { body: SIGNED_BODY } }, async (request, reply) => {

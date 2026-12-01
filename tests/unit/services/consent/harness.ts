@@ -125,6 +125,8 @@ export function consentWorld(options: WorldOptions = {}) {
   const requestJws = (body: Record<string, unknown>, signer: Signer = SERVICE.signer): Promise<string> =>
     signed({ serviceUserId: 'user-1', grant: grant(), ...body }, signer, CONSENT_REQUEST_TYP, 'requests');
   const lookupJws = (body: Record<string, unknown>, signer: Signer = AGENT.signer): Promise<string> => signed(body, signer, CONSENT_LOOKUP_TYP, 'grants');
+  /** The agent asking about the request made for its challenge (`challengeRef`). */
+  const challengeLookupJws = (body: Record<string, unknown>, signer: Signer = AGENT.signer): Promise<string> => signed(body, signer, CONSENT_LOOKUP_TYP, 'challenges');
   const withdrawalJws = (body: Record<string, unknown>, signer: Signer = SERVICE.signer): Promise<string> =>
     signed(body, signer, CONSENT_WITHDRAWAL_TYP, 'withdrawals');
 
@@ -187,6 +189,7 @@ export function consentWorld(options: WorldOptions = {}) {
     grant,
     requestJws,
     lookupJws,
+    challengeLookupJws,
     withdrawalJws,
     passJws,
     passFor,

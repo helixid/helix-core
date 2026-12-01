@@ -92,6 +92,7 @@ function request(id: string, overrides: Partial<NewConsentRequest> = {}): NewCon
     display: { serviceName: 'Shop' },
     returnUrl: 'https://s.example/back',
     expiresAt: new Date('2026-12-01T00:10:00Z'),
+    challengeRefHash: null,
     ...overrides,
   };
 }
@@ -119,6 +120,21 @@ describe.each(backends)('consent repository (%s)', (_name, make) => {
     expect((await repo.transitionRequest('r1', 'approved', { consentId: 'c1' }))?.consentId).toBe('c1');
     expect(await repo.hasRequestForAgent('did:web:a:agents:1')).toBe(true);
     expect(await repo.hasRequestForAgent('did:web:a:agents:9')).toBe(false);
+  });
+
+  it("finds the newest request a service made for an agent's challenge, and no other", async () => {
+    const repo = make();
+    await repo.createRequest(request('r-old', { challengeRefHash: 'sha-1' }));
+    await repo.createRequest(request('r-new', { challengeRefHash: 'sha-1' }));
+    await repo.createRequest(request('r-other-agent', { challengeRefHash: 'sha-1', agentDid: 'did:web:a:agents:2' }));
+    await repo.createRequest(request('r-none'));
+
+    expect((await repo.findRequestByChallenge('did:web:s:services:1', 'did:web:a:agents:1', 'sha-1'))?.id).toBe('r-new');
+    expect((await repo.findRequestByChallenge('did:web:s:services:1', 'did:web:a:agents:2', 'sha-1'))?.id).toBe('r-other-agent');
+    expect(await repo.findRequestByChallenge('did:web:s:services:2', 'did:web:a:agents:1', 'sha-1')).toBeNull();
+    expect(await repo.findRequestByChallenge('did:web:s:services:1', 'did:web:a:agents:1', 'sha-2')).toBeNull();
+    expect((await repo.findRequest('r-none'))?.challengeRefHash).toBeNull();
+    expect((await repo.findRequest('r-new'))?.challengeRefHash).toBe('sha-1');
   });
 
   it('marks expired the requests nobody answered in time, and deletes none', async () => {
@@ -175,5 +191,26 @@ describe('consent storage drivers', () => {
     await prisma.consentRequest.create({ data: { ...request('r9'), display: undefined } });
     const driver = new PrismaConsentStorageDriver(prisma as unknown as PrismaClient);
     expect((await driver.findRequest('r9'))?.display).toBeNull();
+    // A row from before requests carried a challenge reference reads as none.
+    await prisma.consentRequest.create({ data: { ...request('r10'), challengeRefHash: undefined } });
+    expect((await driver.findRequest('r10'))?.challengeRefHash).toBeNull();
+  });
+
+  it('gives a SQLite database made before challenge references the column, and keeps its rows', async () => {
+    const path = join(dir, 'old.sqlite');
+    const old = new SqliteStore(path);
+    old.execute(`CREATE TABLE consent_requests (
+      id TEXT PRIMARY KEY, service_did TEXT NOT NULL, service_user_ref TEXT NOT NULL, agent_did TEXT NOT NULL, grant_json TEXT NOT NULL,
+      grant_digest TEXT NOT NULL, window_until TEXT NOT NULL, hop_lifetime_seconds INTEGER, display TEXT, return_url TEXT, status TEXT NOT NULL,
+      page_token_hash TEXT, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, decided_at TEXT, consent_id TEXT)`);
+    old.execute(`INSERT INTO consent_requests VALUES ('r-before', 'did:web:s:services:1', 'sha256:u1', 'did:web:a:agents:1', '${JSON.stringify(GRANT)}',
+      'sha256:g', '2027-01-01T00:00:00.000Z', NULL, NULL, NULL, 'pending', NULL, '2026-12-01T00:10:00.000Z', '2026-12-01T00:00:00.000Z', NULL, NULL)`);
+
+    const repo = new ConsentRepository(undefined, new SqliteStore(path));
+    expect((await repo.findRequest('r-before'))?.challengeRefHash).toBeNull();
+    await repo.createRequest(request('r-after', { challengeRefHash: 'sha-x' }));
+    expect((await repo.findRequestByChallenge('did:web:s:services:1', 'did:web:a:agents:1', 'sha-x'))?.id).toBe('r-after');
+    // Opening it again finds the column already there.
+    expect(await new ConsentRepository(undefined, new SqliteStore(path)).findRequest('r-after')).not.toBeNull();
   });
 });

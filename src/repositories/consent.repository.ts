@@ -69,6 +69,12 @@ export interface ConsentRequestRow {
   decidedAt: Date | null;
   /** The id of the grant the user signed, once approved. */
   consentId: string | null;
+  /**
+   * SHA-256 of the challenge's start reference the service sent, so the agent
+   * that got that challenge can ask about this request; null for a request
+   * made without one.
+   */
+  challengeRefHash: string | null;
 }
 
 export type NewConsentRequest = Omit<ConsentRequestRow, 'createdAt' | 'decidedAt' | 'consentId' | 'pageTokenHash' | 'status'>;
@@ -110,6 +116,11 @@ export class ConsentRepository {
   /** Compare-and-set: applies `patch` only while the request is still `from`; null when it moved first. */
   transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null> {
     return this.driver.transitionRequest(id, from, patch);
+  }
+
+  /** The newest request `serviceDid` made for `agentDid` under the challenge whose start reference hashes to `challengeRefHash`. */
+  findRequestByChallenge(serviceDid: string, agentDid: string, challengeRefHash: string): Promise<ConsentRequestRow | null> {
+    return this.driver.findRequestByChallenge(serviceDid, agentDid, challengeRefHash);
   }
 
   /** Whether any consent request ever named `agentDid` (its card then leaves `responsibleParty` out). */

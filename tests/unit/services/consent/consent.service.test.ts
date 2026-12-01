@@ -214,6 +214,61 @@ describe('consent request → page → click (L3-H points 1–3, 7)', () => {
   });
 });
 
+describe("the agent finds the request made for its challenge; a live grant is reused", () => {
+  const REF = 'start-0123456789abcdef';
+
+  it('answers the agent about the request made for its challenge: not yet, pending, then approved with the grant, or declined', async () => {
+    const world = consentWorld();
+    const ask = async (signer = AGENT.signer, ref = REF) => world.consent.findChallengeRequest(await world.challengeLookupJws({ serviceDid: SERVICE.did, challengeRef: ref }, signer));
+
+    // Before the user logged in at the service there is no request yet.
+    expect((await refusal(ask())).code).toBe(ErrorCode.CONSENT_REQUEST_NOT_FOUND);
+    const created = await world.consent.createRequest(await world.requestJws({ challengeRef: REF }), 'r');
+    expect(created.status).toBe('pending');
+    expect(await ask()).toMatchObject({ id: created.id, status: 'pending' });
+    // Only the agent the request names may read it; another agent sees nothing.
+    expect((await refusal(ask(OTHER_AGENT.signer))).code).toBe(ErrorCode.CONSENT_REQUEST_NOT_FOUND);
+
+    const page = await world.openPage(created.id);
+    const approved = await world.consent.approve(created.id, { cookieToken: page.pageToken, formToken: page.pageToken, grantDigest: page.request.grantDigest, duration: 'window' }, 'r');
+    expect(await ask()).toMatchObject({ status: 'approved', consentId: approved.consentId, hop: approved.hop });
+
+    const declined = await world.consent.createRequest(await world.requestJws({ challengeRef: 'start-declined-000000' }), 'r');
+    const second = await world.openPage(declined.id);
+    await world.consent.deny(declined.id, { cookieToken: second.pageToken, formToken: second.pageToken }, 'r');
+    expect(await ask(AGENT.signer, 'start-declined-000000')).toMatchObject({ status: 'denied' });
+  });
+
+  it('refuses a lookup or a request whose challenge reference or service is not one', async () => {
+    const world = consentWorld();
+    for (const body of [{ serviceDid: 'nope', challengeRef: REF }, { serviceDid: SERVICE.did, challengeRef: 'short' }, { serviceDid: SERVICE.did }]) {
+      expect((await refusal(world.consent.findChallengeRequest(await world.challengeLookupJws(body))))).toBeInstanceOf(HelixError);
+    }
+    expect((await refusal(world.consent.createRequest(await world.requestJws({ challengeRef: 'short' }), 'r'))).message).toMatch(/challengeRef/);
+    expect((await refusal(world.consent.createRequest(await world.requestJws({ reuseLiveGrant: 'yes' }), 'r'))).message).toMatch(/reuseLiveGrant/);
+  });
+
+  it("answers a request at once with the user's live grant that covers it, when the service asks to reuse one", async () => {
+    const world = consentWorld();
+    const first = await world.consentTo({ grant: world.grant({ scopes: ['orders:read', 'orders:refund'] }) });
+
+    const again = await world.consent.createRequest(await world.requestJws({ challengeRef: REF, reuseLiveGrant: true }), 'r-reuse');
+    expect(again).toMatchObject({ status: 'approved', consentId: first.approved.consentId });
+    // The agent picks it up through its challenge, with no second Allow.
+    const found = await world.consent.findChallengeRequest(await world.challengeLookupJws({ serviceDid: SERVICE.did, challengeRef: REF }));
+    expect(found).toMatchObject({ status: 'approved', consentId: first.approved.consentId, hop: first.approved.hop });
+    expect(world.audit.events.some((event) => event.action?.name === 'reused-grant' && event.authorization?.delegationRef === first.approved.consentId)).toBe(true);
+
+    // Another user, a scope the grant does not cover, or no request to reuse: the user is asked as usual.
+    expect((await world.consent.createRequest(await world.requestJws({ serviceUserId: 'user-2', reuseLiveGrant: true }), 'r')).status).toBe('pending');
+    expect((await world.consent.createRequest(await world.requestJws({ grant: world.grant({ scopes: ['orders:write'] }), reuseLiveGrant: true }), 'r')).status).toBe('pending');
+    expect((await world.consent.createRequest(await world.requestJws({}), 'r')).status).toBe('pending');
+    // A withdrawn grant is not reused.
+    await world.consent.withdrawConsent(await world.withdrawalJws({ consentId: first.approved.consentId }), 'r');
+    expect((await world.consent.createRequest(await world.requestJws({ reuseLiveGrant: true }), 'r')).status).toBe('pending');
+  });
+});
+
 describe('the page opens only from the service, after its login: the consent pass', () => {
   it('without a pass or a page session, the page says to start at the service, and signs nothing', async () => {
     const world = consentWorld();

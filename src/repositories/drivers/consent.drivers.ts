@@ -23,6 +23,7 @@ import type {
 export interface ConsentStorageDriver {
   createRequest(row: NewConsentRequest): Promise<ConsentRequestRow>;
   findRequest(id: string): Promise<ConsentRequestRow | null>;
+  findRequestByChallenge(serviceDid: string, agentDid: string, challengeRefHash: string): Promise<ConsentRequestRow | null>;
   transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null>;
   hasRequestForAgent(agentDid: string): Promise<boolean>;
   expireRequests(now: Date): Promise<number>;
@@ -58,6 +59,14 @@ export class InMemoryConsentStorageDriver implements ConsentStorageDriver {
   async findRequest(id: string): Promise<ConsentRequestRow | null> {
     const row = this.requests.get(id);
     return row ? structuredClone(row) : null;
+  }
+
+  async findRequestByChallenge(serviceDid: string, agentDid: string, challengeRefHash: string): Promise<ConsentRequestRow | null> {
+    const newest = [...this.requests.values()]
+      .filter((row) => row.serviceDid === serviceDid && row.agentDid === agentDid && row.challengeRefHash === challengeRefHash)
+      .sort(byCreated)
+      .at(-1);
+    return newest ? structuredClone(newest) : null;
   }
 
   async transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null> {
@@ -132,6 +141,7 @@ function requestFromPrisma(value: unknown): ConsentRequestRow | null {
   return {
     ...(row as unknown as ConsentRequestRow),
     display: (row['display'] ?? null) as ConsentRequestRow['display'],
+    challengeRefHash: (row['challengeRefHash'] ?? null) as string | null,
   };
 }
 
@@ -153,6 +163,12 @@ export class PrismaConsentStorageDriver implements ConsentStorageDriver {
 
   async findRequest(id: string): Promise<ConsentRequestRow | null> {
     return requestFromPrisma(await this.db.consentRequest.findUnique({ where: { id } }));
+  }
+
+  async findRequestByChallenge(serviceDid: string, agentDid: string, challengeRefHash: string): Promise<ConsentRequestRow | null> {
+    return requestFromPrisma(
+      await this.db.consentRequest.findFirst({ where: { serviceDid, agentDid, challengeRefHash }, orderBy: { createdAt: 'desc' } }),
+    );
   }
 
   async transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null> {
@@ -212,7 +228,8 @@ CREATE TABLE IF NOT EXISTS consent_requests (
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL,
   decided_at TEXT,
-  consent_id TEXT
+  consent_id TEXT,
+  challenge_ref_hash TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_consent_requests_agent ON consent_requests(agent_did);
 CREATE TABLE IF NOT EXISTS user_keys (
@@ -272,6 +289,7 @@ function requestFromSqlite(row: SqliteRow | undefined): ConsentRequestRow | null
     createdAt: date(row['created_at'])!,
     decidedAt: date(row['decided_at']),
     consentId: (row['consent_id'] as string | null) ?? null,
+    challengeRefHash: (row['challenge_ref_hash'] as string | null) ?? null,
   };
 }
 
@@ -310,22 +328,36 @@ function sqliteCreatedAt(): Date {
 export class SqliteConsentStorageDriver implements ConsentStorageDriver {
   constructor(private readonly sqlite: SqliteStore) {
     this.sqlite.execute(CONSENT_SQLITE_DDL);
+    // A database made before requests carried a challenge reference gets the column.
+    const columns = new Set(this.sqlite.query<{ name: string }>('PRAGMA table_info(consent_requests)').map((column) => column.name));
+    if (!columns.has('challenge_ref_hash')) this.sqlite.execute('ALTER TABLE consent_requests ADD COLUMN challenge_ref_hash TEXT');
+    this.sqlite.execute('CREATE INDEX IF NOT EXISTS idx_consent_requests_challenge ON consent_requests(service_did, challenge_ref_hash)');
   }
 
   async createRequest(row: NewConsentRequest): Promise<ConsentRequestRow> {
     this.sqlite.execute(`
       INSERT INTO consent_requests (id, service_did, service_user_ref, agent_did, grant_json, grant_digest, window_until,
-        hop_lifetime_seconds, display, return_url, status, page_token_hash, expires_at, created_at, decided_at, consent_id)
+        hop_lifetime_seconds, display, return_url, status, page_token_hash, expires_at, created_at, decided_at, consent_id, challenge_ref_hash)
       VALUES (${sqliteLiteral(row.id)}, ${sqliteLiteral(row.serviceDid)}, ${sqliteLiteral(row.serviceUserRef)}, ${sqliteLiteral(row.agentDid)},
         ${sqliteLiteral(JSON.stringify(row.grant))}, ${sqliteLiteral(row.grantDigest)}, ${sqliteLiteral(row.windowUntil)},
         ${sqliteLiteral(row.hopLifetimeSeconds)}, ${sqliteLiteral(row.display === null ? null : JSON.stringify(row.display))},
-        ${sqliteLiteral(row.returnUrl)}, 'pending', NULL, ${sqliteLiteral(row.expiresAt)}, ${sqliteLiteral(sqliteCreatedAt())}, NULL, NULL)
+        ${sqliteLiteral(row.returnUrl)}, 'pending', NULL, ${sqliteLiteral(row.expiresAt)}, ${sqliteLiteral(sqliteCreatedAt())}, NULL, NULL,
+        ${sqliteLiteral(row.challengeRefHash)})
     `);
     return (await this.findRequest(row.id))!;
   }
 
   async findRequest(id: string): Promise<ConsentRequestRow | null> {
     return requestFromSqlite(this.sqlite.query<SqliteRow>(`SELECT * FROM consent_requests WHERE id = ${sqliteLiteral(id)} LIMIT 1`)[0]);
+  }
+
+  async findRequestByChallenge(serviceDid: string, agentDid: string, challengeRefHash: string): Promise<ConsentRequestRow | null> {
+    return requestFromSqlite(
+      this.sqlite.query<SqliteRow>(
+        `SELECT * FROM consent_requests WHERE service_did = ${sqliteLiteral(serviceDid)} AND agent_did = ${sqliteLiteral(agentDid)}
+         AND challenge_ref_hash = ${sqliteLiteral(challengeRefHash)} ORDER BY created_at DESC LIMIT 1`,
+      )[0],
+    );
   }
 
   async transitionRequest(id: string, from: ConsentRequestStatus, patch: ConsentRequestPatch): Promise<ConsentRequestRow | null> {

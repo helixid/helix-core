@@ -127,7 +127,13 @@ export interface CreatedConsentRequest {
   resultUrl: string;
   /** Unix seconds. */
   expiresAt: number;
-  status: 'pending';
+  /**
+   * `pending` until the user decides on the page; `approved` at once when the
+   * service asked to reuse a live grant and this user already gave this agent
+   * one that covers the request (`consentId` names it).
+   */
+  status: 'pending' | 'approved';
+  consentId?: string;
 }
 
 export type ConsentRequestState = 'pending' | 'approved' | 'denied' | 'expired';
@@ -310,9 +316,14 @@ export class ConsentService {
     this.#maxWindowSeconds = options.maxWindowSeconds ?? DEFAULT_MAX_CONSENT_WINDOW_SECONDS;
   }
 
-  get audiences(): { requests: string; grants: string; withdrawals: string } {
+  get audiences(): { requests: string; grants: string; withdrawals: string; challenges: string } {
     const base = this.#options.apiBaseUrl;
-    return { requests: `${base}/v1/consent/requests`, grants: `${base}/v1/consent/grants`, withdrawals: `${base}/v1/consent/withdrawals` };
+    return {
+      requests: `${base}/v1/consent/requests`,
+      grants: `${base}/v1/consent/grants`,
+      withdrawals: `${base}/v1/consent/withdrawals`,
+      challenges: `${base}/v1/consent/challenges`,
+    };
   }
 
   pageUrl(id: string): string {
@@ -344,6 +355,12 @@ export class ConsentService {
     if (typeof userId !== 'string' || userId.length === 0 || userId.length > 256) invalid('serviceUserId must name the service user (1 to 256 characters)');
     const display = readDisplay(claims['display']);
     const returnUrl = readReturnUrl(claims['returnUrl']);
+    const challengeRef = claims['challengeRef'];
+    if (challengeRef !== undefined && (typeof challengeRef !== 'string' || challengeRef.length < 16 || challengeRef.length > 200)) {
+      invalid("challengeRef must be the challenge's start reference (16 to 200 characters)");
+    }
+    const reuseLiveGrant = claims['reuseLiveGrant'];
+    if (reuseLiveGrant !== undefined && typeof reuseLiveGrant !== 'boolean') invalid('reuseLiveGrant must be true or false');
     const service = await this.#options.serviceOf(claims.iss);
     if (service === undefined) {
       throw new HelixError(ErrorCode.CONSENT_SERVICE_UNKNOWN, `${claims.iss} is not a service known to this deployment`, 403);
@@ -361,10 +378,11 @@ export class ConsentService {
     await this.#options.repo.expireRequests(new Date(now));
     const id = randomBytes(16).toString('base64url');
     const expiresAt = new Date(now + this.#requestTtlSeconds * 1000);
+    const serviceUserRef = serviceUserRefOf(claims.iss, userId as string);
     await this.#options.repo.createRequest({
       id,
       serviceDid: claims.iss,
-      serviceUserRef: serviceUserRefOf(claims.iss, userId as string),
+      serviceUserRef,
       agentDid: grant.invoker,
       grant,
       grantDigest: hashJson(grant),
@@ -373,6 +391,7 @@ export class ConsentService {
       display: display ?? (service.name === undefined ? null : { serviceName: service.name }),
       returnUrl,
       expiresAt,
+      challengeRefHash: challengeRef === undefined ? null : sha256(challengeRef as string),
     });
     this.#audit({
       eventType: 'consent.requested',
@@ -383,7 +402,47 @@ export class ConsentService {
       resource: publicDid(grant.invoker),
       details: { family: 'consent', phase: 'requested', consentRef: id },
     });
-    return { id, authorizationUrl: this.pageUrl(id), resultUrl: `${this.audiences.requests}/${id}`, expiresAt: seconds(expiresAt), status: 'pending' };
+    const created = { id, authorizationUrl: this.pageUrl(id), resultUrl: `${this.audiences.requests}/${id}`, expiresAt: seconds(expiresAt) };
+    if (reuseLiveGrant === true) {
+      // The user the service just logged in already gave this agent a live grant that covers the request:
+      // the request is answered with it, and no second Allow is asked for.
+      const covering = (await this.#userGrants(claims.iss, serviceUserRef, grant.invoker)).find((given) =>
+        grant.allowedAction.every((scope) => given.credentialSubject.allowedAction.includes(scope)),
+      );
+      if (covering !== undefined && (await this.#options.repo.transitionRequest(id, 'pending', { status: 'approved', decidedAt: new Date(now), consentId: covering.id }))) {
+        this.#audit({
+          eventType: 'consent.approved',
+          action: { category: 'consent', name: 'reused-grant' },
+          outcome: 'succeeded',
+          correlationId: requestId,
+          actor: publicDid(claims.iss),
+          responsibleParty: publicDid(covering.issuer),
+          resource: publicDid(claims.iss),
+          authorization: { source: 'delegation', decision: 'allowed', delegationRef: covering.id, scopeId: scopeReference(covering.credentialSubject.allowedAction) },
+          details: { family: 'consent', phase: 'approved', consentRef: id },
+        });
+        return { ...created, status: 'approved', consentId: covering.id };
+      }
+    }
+    return { ...created, status: 'pending' };
+  }
+
+  /**
+   * `POST /v1/consent/challenges`: the agent asks, in a request it signs,
+   * about the consent request a service made for the challenge it was given
+   * (named by the challenge's start reference). The answer is that request's
+   * state, as `result` gives it: pending, approved with the grant, denied or
+   * expired. Not found until the user has logged in at the service and the
+   * service asked Helix; only the agent the request names may read it.
+   */
+  async findChallengeRequest(jws: unknown): Promise<ConsentRequestResult> {
+    const claims = await this.#verify(jws, CONSENT_LOOKUP_TYP, this.audiences.challenges);
+    const { serviceDid, challengeRef } = claims;
+    if (typeof serviceDid !== 'string' || !serviceDid.startsWith('did:')) invalid('serviceDid must be the service DID');
+    if (typeof challengeRef !== 'string' || challengeRef.length < 16 || challengeRef.length > 200) invalid("challengeRef must be the challenge's start reference");
+    const request = await this.#options.repo.findRequestByChallenge(serviceDid as string, claims.iss, sha256(challengeRef as string));
+    if (!request) throw new HelixError(ErrorCode.CONSENT_REQUEST_NOT_FOUND, 'No consent request for this challenge yet', 404);
+    return this.result(request.id);
   }
 
   async #pending(id: string): Promise<ConsentRequestRow> {
