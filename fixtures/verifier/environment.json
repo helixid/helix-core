@@ -309,7 +309,7 @@
   },
   "status_lists": {
     "https://owner.example/status/1": {
-      "encoded_list": "H4sIAAAAAAAAE2M4wIAXAADrHCIIIAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2M4wIAXAADrHCIIIAAAAA",
       "issuer": "did:key:z6Mkq3Bbq2EiVri4rJQhD8x5NdDpqHKNtuZoBGVhcyRnUTbb",
       "status_purpose": "revocation",
       "id": "https://owner.example/status/1",
@@ -317,7 +317,7 @@
       "valid_until": "2027-01-01T00:00:00Z"
     },
     "https://helix.example/status/1": {
-      "encoded_list": "H4sIAAAAAAAAE2M4wIAXAADrHCIIIAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2M4wIAXAADrHCIIIAAAAA",
       "issuer": "did:key:z6Mkkqty7Rk9ZfbH6XkwYJQXp4dUasTnqzf9gKUC81WSoi4P",
       "status_purpose": "revocation",
       "id": "https://helix.example/status/1",
@@ -325,7 +325,7 @@
       "valid_until": "2027-01-01T00:00:00Z"
     },
     "https://parent.example/status/1": {
-      "encoded_list": "H4sIAAAAAAAAE2M4wIAXAADrHCIIIAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2M4wIAXAADrHCIIIAAAAA",
       "issuer": "did:key:z6MkpagnGTM3Ci2aLdBpE9WgHcBWwtBY8AnwJJpCDFDts2xb",
       "status_purpose": "revocation",
       "id": "https://parent.example/status/1",
@@ -333,7 +333,7 @@
       "valid_until": "2027-01-01T00:00:00Z"
     },
     "https://agent.example/status/1": {
-      "encoded_list": "H4sIAAAAAAAAE2NgwA8ArVUKGSAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2NgwA8ArVUKGSAAAAA",
       "issuer": "did:key:z6MktAj6jUwc1S3XDifaQiu8eAwoZPXdwCC8quWwXMCypzJz",
       "status_purpose": "revocation",
       "id": "https://agent.example/status/1",
@@ -341,7 +341,7 @@
       "valid_until": "2027-01-01T00:00:00Z"
     },
     "https://owner.example/status/stale": {
-      "encoded_list": "H4sIAAAAAAAAE2NgwA8ArVUKGSAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2NgwA8ArVUKGSAAAAA",
       "issuer": "did:key:z6Mkq3Bbq2EiVri4rJQhD8x5NdDpqHKNtuZoBGVhcyRnUTbb",
       "status_purpose": "revocation",
       "id": "https://owner.example/status/stale",
@@ -349,7 +349,7 @@
       "valid_until": "2026-03-01T00:00:00Z"
     },
     "https://owner.example/status/suspension": {
-      "encoded_list": "H4sIAAAAAAAAE2NgwA8ArVUKGSAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2NgwA8ArVUKGSAAAAA",
       "issuer": "did:key:z6Mkq3Bbq2EiVri4rJQhD8x5NdDpqHKNtuZoBGVhcyRnUTbb",
       "status_purpose": "suspension",
       "id": "https://owner.example/status/suspension",
@@ -357,7 +357,7 @@
       "valid_until": "2027-01-01T00:00:00Z"
     },
     "https://owner.example/status/foreign": {
-      "encoded_list": "H4sIAAAAAAAAE2NgwA8ArVUKGSAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2NgwA8ArVUKGSAAAAA",
       "issuer": "did:key:z6MkhGe4c3bBPBRU6UvBm8y5WKucfAhmYSATY83er8MsxbKw",
       "status_purpose": "revocation",
       "id": "https://owner.example/status/foreign",
@@ -365,7 +365,7 @@
       "valid_until": "2027-01-01T00:00:00Z"
     },
     "https://owner.example/status/other-id": {
-      "encoded_list": "H4sIAAAAAAAAE2NgwA8ArVUKGSAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2NgwA8ArVUKGSAAAAA",
       "issuer": "did:key:z6Mkq3Bbq2EiVri4rJQhD8x5NdDpqHKNtuZoBGVhcyRnUTbb",
       "status_purpose": "revocation",
       "id": "https://owner.example/status/1",
@@ -373,7 +373,7 @@
       "valid_until": "2027-01-01T00:00:00Z"
     },
     "https://owner.example/status/cached": {
-      "encoded_list": "H4sIAAAAAAAAE2NgwA8ArVUKGSAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2NgwA8ArVUKGSAAAAA",
       "issuer": "did:key:z6Mkq3Bbq2EiVri4rJQhD8x5NdDpqHKNtuZoBGVhcyRnUTbb",
       "status_purpose": [
         "suspension",
@@ -385,10 +385,10 @@
       "fresh": false
     },
     "https://owner.example/status/bare": {
-      "encoded_list": "H4sIAAAAAAAAE2NgwA8ArVUKGSAAAAA"
+      "encoded_list": "H4sIAAAAAAAA_2NgwA8ArVUKGSAAAAA"
     },
     "https://agent.example/status/card": {
-      "encoded_list": "H4sIAAAAAAAAE2NhwA8Ah0-AaCAAAAA",
+      "encoded_list": "H4sIAAAAAAAA_2NhwA8Ah0-AaCAAAAA",
       "issuer": "did:key:z6MktAj6jUwc1S3XDifaQiu8eAwoZPXdwCC8quWwXMCypzJz",
       "status_purpose": "revocation",
       "id": "https://agent.example/status/card",

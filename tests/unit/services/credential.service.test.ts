@@ -332,6 +332,17 @@ describe('CredentialService', () => {
     });
 
     it('issues a child hop signed by the parent invoker, refuses a broadening one, and walks the stored chain', async () => {
+      // A fixed clock inside every window below (the grandchild's hop narrows validUntil to 2026-12-01).
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-06-01T00:00:00.000Z'));
+      try {
+        await issuesAndWalksAChain();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    async function issuesAndWalksAChain(): Promise<void> {
       const grandchildDid = await custodialAgent();
       const root = await handOff(starterDid, parentDid, { allowedAction: ['read:orders', 'write:orders'], caveats: [{ type: 'MaxAmount', limit: '100', currency: 'USD' }], validUntil: '2027-01-01T00:00:00Z' });
       const { hop, chain } = await service.issueHop(root.id, { invoker: childDid, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '50', currency: 'USD' }] }, 'req');
@@ -350,7 +361,7 @@ describe('CredentialService', () => {
       await expect(service.issueHop(hop.id, { invoker: grandchildDid, allowedAction: ['read:orders'] }, 'req')).rejects.toMatchObject({ message: expect.stringContaining('caveat "MaxAmount"') });
       await expect(service.issueHop(hop.id, { invoker: grandchildDid, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '1', currency: 'USD' }], validUntil: '2028-01-01T00:00:00Z' }, 'req')).rejects.toMatchObject({ message: expect.stringContaining('validUntil broadened') });
       expect((await service.listAgentCredentials(grandchildDid)).hops).toHaveLength(1);
-    });
+    }
 
     it('refuses a hop under a missing, foreign or revoked parent, and a parent that names a controller only', async () => {
       await expect(service.issueHop('urn:zcap:missing', { invoker: childDid, allowedAction: [] }, 'req')).rejects.toMatchObject({ code: ErrorCode.DELEGATION_PARENT_VC_NOT_FOUND });

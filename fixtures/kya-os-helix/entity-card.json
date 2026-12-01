@@ -1015,7 +1015,7 @@
         "id": "https://helix.test/v1/status-list/cards#list",
         "type": "BitstringStatusList",
         "statusPurpose": "revocation",
-        "encodedList": "uH4sIAAAAAAAAE2NggAAAad8iZQgAAAA"
+        "encodedList": "uH4sIAAAAAAAA_2NggAAAad8iZQgAAAA"
       },
       "proof": {
         "type": "DataIntegrityProof",
@@ -1023,7 +1023,7 @@
         "created": "2026-11-21T00:00:00Z",
         "verificationMethod": "did:web:helix.test:acme#key-1",
         "proofPurpose": "assertionMethod",
-        "proofValue": "zuYhL8csNTifEGMPg5rSe83zM5F4whbxc6yU9tN5HNtS7jFF3G71tDbspP8aXdiUyVqUtHKZQU4UDMu42ctUrjp4"
+        "proofValue": "z3FSH94VgLeqLbrUX3zbrdyguLqqF6R1LwGRwsHfpb5Ru73k8hQ8e2wErR5s7dpsZ1n95aV86c389q4Lsy5vgkiTR"
       }
     },
     "revoked": {
@@ -1042,7 +1042,7 @@
         "id": "https://helix.test/v1/status-list/cards#list",
         "type": "BitstringStatusList",
         "statusPurpose": "revocation",
-        "encodedList": "uH4sIAAAAAAAAE2NkgAAA99-IqQgAAAA"
+        "encodedList": "uH4sIAAAAAAAA_2NkgAAA99-IqQgAAAA"
       },
       "proof": {
         "type": "DataIntegrityProof",
@@ -1050,7 +1050,7 @@
         "created": "2026-11-21T00:00:00Z",
         "verificationMethod": "did:web:helix.test:acme#key-1",
         "proofPurpose": "assertionMethod",
-        "proofValue": "z5dJU4DoqJqfVvtimgRWfpTazrtzJcjnkJAU4ntPvF3oFrf8X96bDkp7GkCxvEUxJnYpnDXMkArbUvibTfY8bzFke"
+        "proofValue": "z5VgrNiAMv645LU232V5mxb5s6mKMmAGzk6N3n2URXk6V5LAjiLdT9GFKQRLSoJkEV9J6d5Z85SqE8FMyyhTzk1xC"
       }
     }
   },

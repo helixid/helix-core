@@ -6,6 +6,15 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 
+/**
+ * Sets `key` unless it already has a value. An empty value counts as none:
+ * CI passes a secret that is not set as an empty string, which would
+ * otherwise reach config validation.
+ */
+function useDefault(key: string, value: string): void {
+  if (process.env[key] === undefined || process.env[key] === '') process.env[key] = value;
+}
+
 if (existsSync('.env.test')) {
   for (const line of readFileSync('.env.test', 'utf8').split('\n')) {
     const trimmed = line.trim();
@@ -14,20 +23,20 @@ if (existsSync('.env.test')) {
     if (separator === -1) continue;
     const key = trimmed.slice(0, separator).trim();
     const value = trimmed.slice(separator + 1).trim().replace(/^["']|["']$/g, '');
-    process.env[key] ??= value;
+    useDefault(key, value);
   }
 }
 
 // Provide required environment variables for @helixid/core config validation
-process.env['NODE_ENV'] ??= 'test';
-process.env['API_BASE_URL'] ??= 'http://localhost:3000';
-process.env['DATABASE_URL'] ??= 'postgresql://helixid_test:helixid_test@localhost:5433/helixid_test';
-process.env['HEDERA_OPERATOR_ID'] ??= '0.0.123';
-process.env['HEDERA_OPERATOR_KEY'] ??= '302e020100300506032b657004220420' + 'a'.repeat(64);
-process.env['HEDERA_TOPIC_ID'] ??= '0.0.456';
-process.env['HELIX_SIGNING_KEY'] ??= 'a'.repeat(64);
-process.env['HELIX_ISSUER_DID'] ??= 'did:hedera:testnet:helixissuer';
-process.env['JWT_SESSION_TTL_SECONDS'] ??= '600';
-process.env['HELIX_ADMIN_API_KEY'] ??= 'test-admin-key-0001';
-process.env['DID_METHOD'] ??= 'hedera';
-process.env['HEDERA_MOCK'] ??= 'true';
+useDefault('NODE_ENV', 'test');
+useDefault('API_BASE_URL', 'http://localhost:3000');
+useDefault('DATABASE_URL', 'postgresql://helixid_test:helixid_test@localhost:5433/helixid_test');
+useDefault('HEDERA_OPERATOR_ID', '0.0.123');
+useDefault('HEDERA_OPERATOR_KEY', '302e020100300506032b657004220420' + 'a'.repeat(64));
+useDefault('HEDERA_TOPIC_ID', '0.0.456');
+useDefault('HELIX_SIGNING_KEY', 'a'.repeat(64));
+useDefault('HELIX_ISSUER_DID', 'did:hedera:testnet:helixissuer');
+useDefault('JWT_SESSION_TTL_SECONDS', '600');
+useDefault('HELIX_ADMIN_API_KEY', 'test-admin-key-0001');
+useDefault('DID_METHOD', 'hedera');
+useDefault('HEDERA_MOCK', 'true');

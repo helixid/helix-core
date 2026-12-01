@@ -62,13 +62,27 @@ function base64urlDecode(str: string): Buffer {
   return Buffer.from(base64, 'base64');
 }
 
+/** The gzip header's OS byte (RFC 1952): 255, "unknown". */
+const GZIP_OS_UNKNOWN = 0xff;
+
+/**
+ * gzip with the same bytes on every platform. zlib writes the OS it runs on
+ * into the header (3 on Linux, 19 on macOS), so the same list would encode,
+ * and be signed, differently by machine; the byte is set to "unknown".
+ */
+function gzipPortable(buffer: Buffer): Buffer {
+  const compressed = gzipSync(buffer);
+  compressed[9] = GZIP_OS_UNKNOWN;
+  return compressed;
+}
+
 /**
  * Creates a new status list bitstring (W3C Bitstring Status List).
  * Default size: 131072 bits (16KB uncompressed).
  */
 export function createStatusList(size: number = 131072): string {
   const buffer = Buffer.alloc(Math.ceil(size / 8), 0);
-  const compressed = gzipSync(buffer);
+  const compressed = gzipPortable(buffer);
   return base64urlEncode(compressed);
 }
 
@@ -92,7 +106,7 @@ export function setBit(encodedList: string, index: number, value: 0 | 1): string
     buffer[byteIndex] = byte & ~(1 << (7 - bitIndex));
   }
 
-  const newCompressed = gzipSync(buffer);
+  const newCompressed = gzipPortable(buffer);
   return base64urlEncode(newCompressed);
 }
 
