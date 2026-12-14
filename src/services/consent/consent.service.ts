@@ -198,10 +198,21 @@ const sha256 = (value: string): string => createHash('sha256').update(value).dig
 /** The agent's label for a person, as Helix keeps it: salted with the agent's DID, so equal labels at two agents differ. */
 const agentLabelHash = (agentDid: string, label: string): string => sha256(`${agentDid}\u0000${label}`);
 
-function readAgentLabel(value: unknown): string | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== 'string' || value.length === 0 || value.length > 256) invalid("forUser must be the agent's own label for the person (1 to 256 characters)");
+function checkAgentLabel(name: 'appUserId' | 'forUser', value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 256) invalid(`${name} must be your app's own id for the person (1 to 256 characters)`);
   return value as string;
+}
+
+/**
+ * The agent's own id for the person it acts for, from a signed request:
+ * `appUserId`, or `forUser`, its deprecated older name. Both may be given
+ * only with the same value.
+ */
+function readAgentLabel(claims: Record<string, unknown>): string | undefined {
+  const appUserId = claims['appUserId'] === undefined ? undefined : checkAgentLabel('appUserId', claims['appUserId']);
+  const forUser = claims['forUser'] === undefined ? undefined : checkAgentLabel('forUser', claims['forUser']);
+  if (appUserId !== undefined && forUser !== undefined && appUserId !== forUser) invalid('appUserId and forUser (its deprecated older name) differ: send appUserId only');
+  return appUserId ?? forUser;
 }
 const seconds = (date: Date): number => Math.floor(date.getTime() / 1000);
 
@@ -444,16 +455,17 @@ export class ConsentService {
    * expired. Not found until the user has logged in at the service and the
    * service asked Helix; only the agent the request names may read it.
    *
-   * With `forUser`, the agent's own label for the person it acts for, an
-   * approved request is filed under it (once; a salted hash): after a restart
-   * the agent reads its live grants back by that label (`findGrants`).
+   * With `appUserId`, the agent's own id for the person it acts for
+   * (`forUser`, its deprecated older name, is still read), an approved
+   * request is filed under it (once; a salted hash): after a restart the
+   * agent reads its live grants back by that id (`findGrants`).
    */
   async findChallengeRequest(jws: unknown): Promise<ConsentRequestResult> {
     const claims = await this.#verify(jws, CONSENT_LOOKUP_TYP, this.audiences.challenges);
     const { serviceDid, challengeRef } = claims;
     if (typeof serviceDid !== 'string' || !serviceDid.startsWith('did:')) invalid('serviceDid must be the service DID');
     if (typeof challengeRef !== 'string' || challengeRef.length < 16 || challengeRef.length > 200) invalid("challengeRef must be the challenge's start reference");
-    const label = readAgentLabel(claims['forUser']);
+    const label = readAgentLabel(claims);
     const request = await this.#options.repo.findRequestByChallenge(serviceDid as string, claims.iss, sha256(challengeRef as string));
     if (!request) throw new HelixError(ErrorCode.CONSENT_REQUEST_NOT_FOUND, 'No consent request for this challenge yet', 404);
     const result = await this.result(request.id);
@@ -670,8 +682,10 @@ export class ConsentService {
    * - **An agent** reads grants given to it: those a user gave it at a
    *   service (`serviceDid` and `serviceUserId`, the service's own id for
    *   the user), those that already cover a consent request a service just
-   *   handed it (`requestId`), or, naming nothing, all of them (at
-   *   `serviceDid` only, when it names one).
+   *   handed it (`requestId`), those it filed under its own id for the
+   *   person (`serviceDid` and `appUserId`, or the deprecated `forUser`),
+   *   or, naming nothing, all of them (at `serviceDid` only, when it names
+   *   one).
    */
   async findGrants(jws: unknown): Promise<{ grants: SignedDelegationHop[] }> {
     const claims = await this.#verify(jws, CONSENT_LOOKUP_TYP, this.audiences.grants);
@@ -686,7 +700,7 @@ export class ConsentService {
       if (agentDid !== undefined && (typeof agentDid !== 'string' || !agentDid.startsWith('did:'))) invalid('agentDid must be an agent DID');
       return { grants: await this.#userGrants(claims.iss, serviceUserRefOf(claims.iss, userId()), agentDid as string | undefined) };
     }
-    const label = readAgentLabel(claims['forUser']);
+    const label = readAgentLabel(claims);
     if (label !== undefined) {
       // The agent's own filing: its live grants at `serviceDid` it filed under this label when it picked them up.
       if (typeof serviceDid !== 'string' || !serviceDid.startsWith('did:')) invalid('serviceDid must be the service DID: grants are filed per service');
