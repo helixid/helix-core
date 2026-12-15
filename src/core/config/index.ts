@@ -174,8 +174,8 @@ export const ConfigSchema = z.object({
   HOSTED_ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
   HOSTED_REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(365).default(30),
   // Where the console is served, used to build email-verification links
-  // (e.g. https://hosted.helixid.io/account/verify-email?token=...).
-  HOSTED_CONSOLE_BASE_URL: z.string().url().default('https://hosted.helixid.io'),
+  // (e.g. https://app.helixid.dev/account/verify-email?token=...).
+  HOSTED_CONSOLE_BASE_URL: z.string().url().default('https://app.helixid.dev'),
   HOSTED_EMAIL_VERIFICATION_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(24),
   GOOGLE_CLIENT_ID: z.string().optional(),
   GOOGLE_CLIENT_SECRET: z.string().optional(),
