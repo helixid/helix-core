@@ -450,3 +450,139 @@ model RegistryEntry {
 
   @@map("registry_entries")
 }
+
+// ---------------------------------------------------------------------------
+// OAuth 2.1 authorization server for MCP (oauthAuthorizationServerRoutes).
+// One HelixID-run AS: MCP clients register (RFC 7591), the provider logs its
+// user in, the user consents on Helix's page, and tokens are bound to a
+// Helix-held agent DID and the user's consent grant. Secrets are stored as
+// SHA-256 only. "Unique among live rows" is a nullable @unique column that
+// holds the key while the row is live and is set to null when it is revoked
+// or retired (NULLs never collide), so no raw-SQL partial index is needed.
+// ---------------------------------------------------------------------------
+
+/// An MCP server (RFC 8707 resource) a service registered with the AS.
+model OAuthResource {
+  id                 String    @id
+  /// Canonical resource URL.
+  resource           String
+  /// `resource` while live, null once revoked: one live registration per URL.
+  liveResource       String?   @unique
+  serviceDid         String
+  /// The provider's own login page; the AS sends the browser here with `helix_authorization=<id>`.
+  loginUrl           String
+  displayName        String
+  logoUrl            String?
+  scopes             Json
+  defaultScopes      Json?
+  /// 'open' (any registered client) or 'allowlist' (only allowedClientIds).
+  registrationPolicy String
+  allowedClientIds   Json?
+  /// The longest a consent grant for this resource may last, in seconds.
+  grantWindowSeconds Int
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  revokedAt          DateTime?
+
+  @@index([serviceDid])
+  @@index([resource])
+  @@map("oauth_resources")
+}
+
+/// A client registered through RFC 7591 dynamic client registration.
+model OAuthClient {
+  clientId                String    @id
+  /// SHA-256 of the client secret; null for public clients (token_endpoint_auth_method none).
+  secretHash              String?
+  clientName              String
+  redirectUris            Json
+  tokenEndpointAuthMethod String
+  grantTypes              Json
+  createdAt               DateTime  @default(now())
+  lastUsedAt              DateTime?
+  disabledAt              DateTime?
+
+  @@map("oauth_clients")
+}
+
+/// One /oauth/authorize request, from the client's redirect to the code.
+model OAuthAuthorizationRequest {
+  id               String    @id
+  clientId         String
+  resourceId       String
+  redirectUri      String
+  state            String?
+  codeChallenge    String
+  scopes           Json
+  /// SHA-256 of the browser-binding cookie set at /oauth/authorize.
+  browserTokenHash String
+  /// Set when the provider's login assertion is accepted.
+  serviceUserRef   String?
+  agentDid         String?
+  consentRequestId String?
+  /// pending → logged_in → code_issued, or denied / expired.
+  status           String
+  expiresAt        DateTime
+  createdAt        DateTime  @default(now())
+
+  @@index([status, expiresAt])
+  @@map("oauth_authorization_requests")
+}
+
+/// The Helix-held agent DID that acts for one user of one service through one client.
+model OAuthAgentBinding {
+  id             String    @id
+  clientId       String
+  serviceDid     String
+  serviceUserRef String
+  agentDid       String
+  /// `<clientId> <serviceDid> <serviceUserRef>` while live, null once retired: one live agent per triple.
+  liveKey        String?   @unique
+  createdAt      DateTime  @default(now())
+  /// Set when the agent was revoked: the next authorization creates a new DID.
+  retiredAt      DateTime?
+
+  @@index([clientId, serviceDid, serviceUserRef])
+  @@index([serviceDid])
+  @@index([agentDid])
+  @@map("oauth_agent_bindings")
+}
+
+/// A one-time authorization code (stored as SHA-256).
+model OAuthAuthorizationCode {
+  codeHash               String    @id
+  authorizationRequestId String
+  clientId               String
+  resource               String
+  redirectUri            String
+  codeChallenge          String
+  scopes                 Json
+  agentDid               String
+  grantId                String
+  expiresAt              DateTime
+  createdAt              DateTime  @default(now())
+  usedAt                 DateTime?
+
+  @@map("oauth_authorization_codes")
+}
+
+/// A refresh token (stored as SHA-256), rotated on every use; a family is one chain of rotations.
+model OAuthRefreshToken {
+  tokenHash     String    @id
+  familyId      String
+  clientId      String
+  resource      String
+  agentDid      String
+  grantId       String
+  scopes        Json
+  expiresAt     DateTime
+  createdAt     DateTime  @default(now())
+  rotatedAt     DateTime?
+  revokedAt     DateTime?
+  revokedReason String?
+
+  @@index([familyId])
+  @@index([grantId])
+  @@index([agentDid, clientId])
+  @@map("oauth_refresh_tokens")
+}
