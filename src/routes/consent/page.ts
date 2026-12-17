@@ -177,6 +177,19 @@ function durationText(choice: ConsentPage['durations'][number]): { name: string;
   return { name: choice.value === 'window' ? 'Longest offered' : choice.label, detail: `until ${formatUtc(choice.validUntil)}` };
 }
 
+/**
+ * For a request Helix made for an OAuth client: the app as it named itself
+ * (never verified) and where the browser goes back to, so the user can tell
+ * a look-alike app from the one they meant to connect.
+ */
+function clientNote(client: { name: string; redirectHost: string } | undefined): string {
+  if (client === undefined) return '';
+  return (
+    `<div class="note" data-testid="consent-client">${ICON.agent}<span><strong>${escapeHtml(client.name)}</strong> (an unverified app) will receive this access ` +
+    `and you will return to <strong data-testid="consent-client-host">${escapeHtml(client.redirectHost)}</strong>. Allow it only if you started this from that app.</span></div>`
+  );
+}
+
 export function renderConsentPage(page: ConsentPage, actionBase: string): string {
   const { request } = page;
   const logo = request.display?.logoUrl;
@@ -212,6 +225,7 @@ export function renderConsentPage(page: ConsentPage, actionBase: string): string
       `<span class="party">${logo === undefined ? escapeHtml([...page.serviceName.trim()][0] ?? '') : `<img src="${escapeHtml(logo)}" alt="">`}</span></div>` +
       `<h1 data-testid="consent-title">${service}</h1>` +
       `<p><strong data-testid="consent-agent">${agent}</strong> asks to act for you at <strong>${service}</strong> with:</p></header>` +
+      clientNote(request.display?.client) +
       `<h2>Permissions</h2><ul class="scopes" data-testid="consent-scopes">${scopes}</ul>` +
       `<p class="muted">Switch off anything you do not want to allow.</p>` +
       form(
