@@ -172,7 +172,8 @@ async function browserSignIn(served: Served, clientId: string, userId = 'user-1'
 const tokenRequest = (server: FastifyInstance, fields: Record<string, string>, headers: Record<string, string> = {}) =>
   server.inject({ method: 'POST', url: '/oauth/token', headers: { ...FORM, ...headers }, payload: form(fields) });
 
-describe('OAuth authorization server routes', () => {
+// Each test drives whole browser flows through the real consent service: allow more than the 5 s default on slow disks.
+describe('OAuth authorization server routes', { timeout: 60_000 }, () => {
   it('runs a whole sign-in through the browser and the consent page, then tokens, introspection, refresh and revocation', async () => {
     const served = await serve();
     const { client } = await setUp(served);

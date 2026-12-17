@@ -701,6 +701,313 @@ paths:
           description: Audit entry recorded
         "403":
           description: Admin authorization required
+  /.well-known/oauth-authorization-server:
+    get:
+      summary: OAuth authorization server metadata (RFC 8414)
+      description: Issuer, endpoints, JWKS URI and supported methods. PKCE S256 only. registration_endpoint is present only when dynamic client registration is enabled.
+      responses:
+        "200":
+          description: Authorization server metadata
+  /oauth/jwks.json:
+    get:
+      summary: Keys that verify the access tokens (current key, then retired ones)
+      responses:
+        "200":
+          description: "{ keys: Ed25519 public JWKs with kid, alg EdDSA, use sig }"
+  /oauth/register:
+    post:
+      summary: Register an MCP client (RFC 7591 dynamic client registration)
+      description: Open registration; absent when HELIX_OAUTH_DCR_ENABLED=false. Redirect URIs must be https, or http on a loopback host. A client listing no grant_types gets authorization_code only (no refresh tokens).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_name, redirect_uris]
+              properties:
+                client_name:
+                  type: string
+                redirect_uris:
+                  type: array
+                  maxItems: 5
+                  items:
+                    type: string
+                grant_types:
+                  type: array
+                  items:
+                    type: string
+                    enum: [authorization_code, refresh_token]
+                token_endpoint_auth_method:
+                  type: string
+                  enum: [none, client_secret_basic]
+      responses:
+        "201":
+          description: "{ client_id, client_id_issued_at, client_secret? (client_secret_basic only), client_name, redirect_uris, grant_types, response_types, token_endpoint_auth_method }"
+        "400":
+          description: "{ error: invalid_redirect_uri | invalid_client_metadata, error_description }"
+  /oauth/authorize:
+    get:
+      summary: Start an authorization (authorization code with PKCE)
+      description: >-
+        Requires response_type=code, client_id, redirect_uri, code_challenge, code_challenge_method=S256 and resource
+        (a registered MCP server URL); scope and state are optional. Sets an HttpOnly browser cookie and sends the browser
+        to the provider's login page with the helix_authorization parameter. Errors before the redirect URI is validated
+        are shown as an HTML page; later ones go back to the redirect URI.
+      responses:
+        "303":
+          description: To the provider's loginUrl, or an error to the client's redirect URI
+        "400":
+          description: HTML error page (unknown client, unregistered redirect URI)
+  /oauth/authorize/login:
+    get:
+      summary: Return from the provider's login with a signed login assertion
+      description: >-
+        assertion is a JWS of typ helix-oauth-login+jwt signed by the service's DID (claims authorizationId,
+        serviceUserId, exp at most 120 s; audience this endpoint). Requires the browser cookie set by /oauth/authorize.
+        Opens the Helix consent page for a new grant, or returns a code at once when a live grant already covers the request.
+      parameters:
+        - in: query
+          name: assertion
+          required: true
+          schema:
+            type: string
+      responses:
+        "303":
+          description: To the consent page (/consent/{id}), or to the client's redirect URI
+        "400":
+          description: HTML error page
+  /oauth/authorize/consented:
+    get:
+      summary: Return from the consent page
+      parameters:
+        - in: query
+          name: authorization
+          required: true
+          schema:
+            type: string
+      responses:
+        "303":
+          description: To the client's redirect URI with code and state (and iss), or error=access_denied
+        "400":
+          description: HTML error page
+  /oauth/token:
+    post:
+      summary: Exchange a code, or refresh (RFC 6749; access tokens are RFC 9068 JWTs, typ at+jwt)
+      description: >-
+        Form-encoded. Public clients send client_id; confidential clients use HTTP Basic (client_secret_post is refused).
+        Each access token has one audience, the resource. A refresh token is single use; reusing one revokes its whole family.
+        A refresh is refused once the grant is withdrawn or expired, or the agent is revoked.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type]
+              properties:
+                grant_type:
+                  type: string
+                  enum: [authorization_code, refresh_token]
+                code:
+                  type: string
+                code_verifier:
+                  type: string
+                redirect_uri:
+                  type: string
+                resource:
+                  type: string
+                refresh_token:
+                  type: string
+                scope:
+                  type: string
+                client_id:
+                  type: string
+      responses:
+        "200":
+          description: "{ access_token, token_type: Bearer, expires_in, refresh_token?, scope } (Cache-Control: no-store)"
+        "400":
+          description: "{ error: invalid_request | invalid_grant | invalid_scope | invalid_target | unsupported_grant_type, error_description }"
+        "401":
+          description: "{ error: invalid_client } with WWW-Authenticate: Basic for Basic failures"
+  /oauth/revoke:
+    post:
+      summary: Revoke a token (RFC 7009)
+      description: A refresh token revokes its family; an access token revokes the refresh family it came from. Always 200 for an authenticated client.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                token_type_hint:
+                  type: string
+                  enum: [access_token, refresh_token]
+                client_id:
+                  type: string
+      responses:
+        "200":
+          description: Revoked, or nothing to revoke
+        "401":
+          description: "{ error: invalid_client }"
+  /oauth/introspect:
+    post:
+      summary: Introspect a token (RFC 7662), for the service that owns the token's resource
+      description: >-
+        Callers are authenticated by the host's authorizeIntrospection hook (hosted: HTTP Basic, client_id the service
+        DID, client_secret that service's API key). Without a hook every caller is refused, as on the reference server.
+        A token for another service's resource reads { active: false }.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                token_type_hint:
+                  type: string
+      responses:
+        "200":
+          description: "{ active: false }, or { active: true, token_type, scope, client_id, sub, aud, iss, exp, iat, act, helix_grant, helix_service }"
+        "401":
+          description: Caller not authenticated
+  /v1/oauth/resources:
+    get:
+      summary: List a service's MCP server registrations
+      parameters:
+        - in: query
+          name: serviceDid
+          required: true
+          schema:
+            type: string
+        - in: header
+          name: x-admin-api-key
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "{ resources: OAuthResource[] }"
+        "403":
+          description: Admin authorization required
+    post:
+      summary: Register an MCP server (resource) of a service
+      parameters:
+        - in: header
+          name: x-admin-api-key
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/OAuthResourceFields"
+                - type: object
+                  required: [serviceDid, resource, loginUrl, scopes]
+                  properties:
+                    serviceDid:
+                      type: string
+                    resource:
+                      type: string
+                      description: The MCP server URL (https, or http on loopback), no query or fragment
+      responses:
+        "201":
+          description: OAuthResource
+        "400":
+          description: OAUTH_RESOURCE_INVALID
+        "403":
+          description: Admin authorization required
+        "409":
+          description: OAUTH_RESOURCE_CONFLICT (the URL is already registered)
+  /v1/oauth/resources/{id}:
+    parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      - in: header
+        name: x-admin-api-key
+        required: true
+        schema:
+          type: string
+    get:
+      summary: Read an MCP server registration
+      responses:
+        "200":
+          description: OAuthResource
+        "404":
+          description: OAUTH_RESOURCE_NOT_FOUND
+    patch:
+      summary: Change a registration (the resource URL and its service never change)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OAuthResourceFields"
+      responses:
+        "200":
+          description: OAuthResource
+        "400":
+          description: OAUTH_RESOURCE_INVALID
+        "404":
+          description: OAUTH_RESOURCE_NOT_FOUND
+    delete:
+      summary: Revoke a registration (no new authorizations or refreshes for it)
+      responses:
+        "204":
+          description: Revoked
+        "404":
+          description: OAUTH_RESOURCE_NOT_FOUND
+  /v1/oauth/resources/{id}/bindings:
+    get:
+      summary: List the live client-agent bindings of the registration's service
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: header
+          name: x-admin-api-key
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "{ bindings: [{ id, clientId, serviceDid, agentDid, createdAt }] }"
+        "404":
+          description: OAUTH_RESOURCE_NOT_FOUND
+  /v1/oauth/bindings/{id}:
+    delete:
+      summary: Revoke a binding (its agent is revoked and its grants withdrawn)
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+        - in: header
+          name: x-admin-api-key
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Revoked
+        "404":
+          description: OAUTH_BINDING_NOT_FOUND
 components:
   schemas:
     CreateDIDRequest:
@@ -824,3 +1131,53 @@ components:
           type: string
           format: date-time
           description: Optional; defaults to now if omitted.
+    OAuthResourceFields:
+      type: object
+      description: The fields of an MCP server registration a service may set or change.
+      properties:
+        loginUrl:
+          type: string
+          description: The provider's login page (https); Helix sends the browser there with helix_authorization.
+        displayName:
+          type: string
+          description: The name on the consent page; default the service's name.
+        logoUrl:
+          type: [string, "null"]
+        scopes:
+          type: array
+          items:
+            type: string
+        defaultScopes:
+          type: [array, "null"]
+          items:
+            type: string
+        registrationPolicy:
+          type: string
+          enum: [open, allowlist]
+        allowedClientIds:
+          type: [array, "null"]
+          items:
+            type: string
+        grantWindowSeconds:
+          type: integer
+          description: How long a consent grant made for this resource lasts (at most CONSENT_MAX_WINDOW_SECONDS).
+    OAuthResource:
+      allOf:
+        - $ref: "#/components/schemas/OAuthResourceFields"
+        - type: object
+          properties:
+            id:
+              type: string
+            resource:
+              type: string
+            serviceDid:
+              type: string
+            createdAt:
+              type: string
+              format: date-time
+            updatedAt:
+              type: string
+              format: date-time
+            revokedAt:
+              type: [string, "null"]
+              format: date-time

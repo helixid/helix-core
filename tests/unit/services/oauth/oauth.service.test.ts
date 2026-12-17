@@ -983,6 +983,32 @@ describe('housekeeping', () => {
     expect((await world.service.sweep()).disabledClients).toBe(0);
   });
 
+  it('sweeps as a job until stopped, and reports a failing run', async () => {
+    vi.useFakeTimers();
+    try {
+      const world = oauthWorld();
+      const sweep = vi
+        .spyOn(world.service, 'sweep')
+        .mockRejectedValueOnce(new Error('db down'))
+        .mockRejectedValueOnce('not an error')
+        .mockResolvedValue({ expiredAuthorizations: 0, disabledClients: 0 });
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+      world.service.startSweeping(1000);
+      world.service.startSweeping(1000);
+      await vi.advanceTimersByTimeAsync(3500);
+      expect(sweep).toHaveBeenCalledTimes(3);
+      expect(error).toHaveBeenCalledWith('OAUTH_SWEEP_FAILED', 'db down');
+      expect(error).toHaveBeenCalledWith('OAUTH_SWEEP_FAILED', 'not an error');
+      world.service.stopSweeping();
+      world.service.stopSweeping();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(sweep).toHaveBeenCalledTimes(3);
+      error.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps going when the audit trail fails', async () => {
     const failing = { record: () => Promise.reject(new Error('down')) };
     const throwing = {

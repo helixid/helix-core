@@ -179,6 +179,8 @@ export const ConfigSchema = z.object({
   HELIX_OAUTH_CODE_TTL_SECONDS: z.coerce.number().int().min(10).max(600).default(60),
   // Registered clients unused this many days are disabled (0: never).
   HELIX_OAUTH_CLIENT_IDLE_DAYS: z.coerce.number().int().min(0).max(3650).default(90),
+  // How often the sweep expires unanswered authorizations and disables idle clients (0: off).
+  HELIX_OAUTH_SWEEP_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(86400).default(300),
   // Open dynamic client registration (RFC 7591) at /oauth/register.
   HELIX_OAUTH_DCR_ENABLED: z
     .enum(['true', 'false'])

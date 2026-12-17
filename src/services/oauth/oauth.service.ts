@@ -331,6 +331,7 @@ export class OAuthService {
   readonly #codeTtl: number;
   readonly #clientIdleDays: number;
   readonly #maxGrantWindow: number;
+  #sweepTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(options: OAuthServiceOptions) {
     this.#options = options;
@@ -1367,6 +1368,20 @@ export class OAuthService {
     const disabledClients =
       this.#clientIdleDays > 0 ? await this.#repo.disableIdleClients(new Date(now - this.#clientIdleDays * 86_400_000), new Date(now)) : 0;
     return { expiredAuthorizations, disabledClients };
+  }
+
+  /** Runs `sweep` every `intervalMs` until `stopSweeping` (a second start is ignored; the timer never holds the process open). */
+  startSweeping(intervalMs: number): void {
+    if (this.#sweepTimer !== undefined) return;
+    this.#sweepTimer = setInterval(() => {
+      this.sweep().catch((error: unknown) => console.error('OAUTH_SWEEP_FAILED', error instanceof Error ? error.message : String(error)));
+    }, intervalMs);
+    this.#sweepTimer.unref?.();
+  }
+
+  stopSweeping(): void {
+    if (this.#sweepTimer !== undefined) clearInterval(this.#sweepTimer);
+    this.#sweepTimer = undefined;
   }
 }
 

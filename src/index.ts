@@ -188,6 +188,7 @@ export type {
   ConsentServiceInfo,
   ConsentServiceOptions,
   CreatedConsentRequest,
+  HostedConsentRequestInput,
   ConsentPageAccess,
   ConsentPageOpening,
   WithdrawnConsent,
@@ -212,6 +213,7 @@ export { consentServiceDirectory, consentAgentScopes, consentAgentName } from '.
 export type { ServiceDirectorySources } from './services/consent/directory.js';
 export { ConsentRepository, CONSENT_REQUEST_STATUSES } from './repositories/consent.repository.js';
 export type {
+  ConsentClientDisplay,
   ConsentDisplay,
   ConsentRequestRow,
   ConsentRequestStatus,
@@ -219,3 +221,72 @@ export type {
   UserKeyRow,
 } from './repositories/consent.repository.js';
 export { CONSENT_SQLITE_DDL } from './repositories/drivers/consent.drivers.js';
+
+// The OAuth 2.1 authorization server for MCP clients (MCP authorization spec, RFC 7591 registration, RFC 9068 access tokens).
+export { default as oauthAuthorizationServerRoutes, readClientCredentials } from './routes/oauth/index.js';
+export type { OAuthRouteAction, OAuthRouteOptions } from './routes/oauth/index.js';
+export {
+  OAuthService,
+  signOAuthLoginAssertion,
+  oauthBrowserCookieName,
+  OAUTH_LOGIN_TYP,
+  OAUTH_LOGIN_MAX_SECONDS,
+  OAUTH_AUTHORIZATION_PARAM,
+  OAUTH_ACCESS_TOKEN_TYP,
+  DEFAULT_OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+  DEFAULT_OAUTH_REFRESH_TOKEN_TTL_DAYS,
+  DEFAULT_OAUTH_AUTHORIZATION_TTL_SECONDS,
+  DEFAULT_OAUTH_CODE_TTL_SECONDS,
+  DEFAULT_OAUTH_CLIENT_IDLE_DAYS,
+  DEFAULT_OAUTH_GRANT_WINDOW_SECONDS,
+  DEFAULT_OAUTH_MAX_GRANT_WINDOW_SECONDS,
+} from './services/oauth/oauth.service.js';
+export type {
+  OAuthAccessTokenClaims,
+  OAuthAgentPort,
+  OAuthAuthorizeOutcome,
+  OAuthBrowserOutcome,
+  OAuthClientCredentials,
+  OAuthClientRegistration,
+  OAuthConsentPort,
+  OAuthGrantPort,
+  OAuthGrantView,
+  OAuthHostedConsentInput,
+  OAuthIntrospection,
+  OAuthServiceOptions,
+  OAuthTokenResponse,
+} from './services/oauth/oauth.service.js';
+export { createOAuthSigningKey, parsePreviousOAuthKeys, DEFAULT_OAUTH_SIGNING_KID } from './services/oauth/oauth-keys.js';
+export type { OAuthKeyConfig, OAuthPublicJwk, OAuthSigningKey } from './services/oauth/oauth-keys.js';
+export {
+  OAuthError,
+  MAX_REDIRECT_URIS,
+  MAX_URL_LENGTH,
+  canonicalResource,
+  isScopeToken,
+  matchRedirectUri,
+  parseScopeParameter,
+  readLoginUrl,
+  readRedirectUri,
+} from './services/oauth/oauth-validation.js';
+export type { OAuthErrorCode } from './services/oauth/oauth-validation.js';
+export { oauthAgentPort, oauthGrantPort, oauthConsentPort, OAUTH_CUSTODY_ACTOR } from './services/oauth/oauth-adapters.js';
+export type { OAuthAgentAdapterOptions, OAuthGrantAdapterOptions } from './services/oauth/oauth-adapters.js';
+export {
+  OAuthRepository,
+  OAUTH_REGISTRATION_POLICIES,
+  OAUTH_CLIENT_AUTH_METHODS,
+  OAUTH_AUTHORIZATION_STATUSES,
+} from './repositories/oauth.repository.js';
+export type {
+  OAuthAgentBindingRow,
+  OAuthAuthorizationCodeRow,
+  OAuthAuthorizationRequestRow,
+  OAuthAuthorizationStatus,
+  OAuthClientAuthMethod,
+  OAuthClientRow,
+  OAuthRefreshTokenRow,
+  OAuthRegistrationPolicy,
+  OAuthResourceRow,
+} from './repositories/oauth.repository.js';
+export { OAUTH_SQLITE_DDL } from './repositories/drivers/oauth.drivers.js';

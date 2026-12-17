@@ -148,6 +148,7 @@ describe('OAuth configuration', () => {
       HELIX_OAUTH_AUTHORIZATION_TTL_SECONDS: 600,
       HELIX_OAUTH_CODE_TTL_SECONDS: 60,
       HELIX_OAUTH_CLIENT_IDLE_DAYS: 90,
+      HELIX_OAUTH_SWEEP_INTERVAL_SECONDS: 300,
       HELIX_OAUTH_DCR_ENABLED: true,
     });
     expect(config.HELIX_OAUTH_SIGNING_KEY).toBeUndefined();
@@ -167,6 +168,8 @@ describe('OAuth configuration', () => {
     ['HELIX_OAUTH_ACCESS_TOKEN_TTL_SECONDS', '3601'],
     ['HELIX_OAUTH_CODE_TTL_SECONDS', '601'],
     ['HELIX_OAUTH_REFRESH_TOKEN_TTL_DAYS', '0'],
+    ['HELIX_OAUTH_SWEEP_INTERVAL_SECONDS', '-1'],
+    ['HELIX_OAUTH_SWEEP_INTERVAL_SECONDS', '86401'],
   ])('refuses %s=%s', (name, value) => {
     expect(() => loadConfig({ ...BASE, [name]: value })).toThrow(name);
   });
