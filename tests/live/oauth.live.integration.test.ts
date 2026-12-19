@@ -112,9 +112,13 @@ describe.skipIf(process.env['LIVE_DID_METHOD'] !== 'web')('OAuth authorization s
       redirect: 'manual',
     });
     expect(approved.status, await approved.clone().text()).toBe(303);
+    // Back from the consent form, a page forwards the browser to the client (a redirect would be held by the
+    // consent page's form-action 'self'): its link names the callback.
     const done = await fetch(local(approved.headers.get('location')!), { headers: { cookie: browserCookie }, redirect: 'manual' });
-    expect(done.status).toBe(303);
-    const callback = new URL(done.headers.get('location')!);
+    expect(done.status).toBe(200);
+    const forwardPage = await done.text();
+    expect(forwardPage).toContain('<meta http-equiv="refresh" content="0; url=');
+    const callback = new URL(/<a class="button" href="([^"]+)" data-testid="oauth-return-link">/.exec(forwardPage)![1]!.replace(/&amp;/g, '&'));
     expect(`${callback.origin}${callback.pathname}`).toBe(REDIRECT);
     expect(callback.searchParams.get('state')).toBe('live-state');
 
