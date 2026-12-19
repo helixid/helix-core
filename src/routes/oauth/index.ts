@@ -22,7 +22,9 @@
  * - `GET /oauth/authorize/login?assertion=`: back from the provider's login;
  *   on to the Helix consent page, or straight back to the client.
  * - `GET /oauth/authorize/consented?authorization=`: back from the consent
- *   page; to the client with a code or an error.
+ *   page; to the client with a code or an error, by a page that forwards
+ *   (meta refresh), since the consent page's `form-action 'self'` holds a
+ *   redirect to another origin.
  * - `POST /oauth/token`, `POST /oauth/revoke`: form posts, client
  *   authentication by Basic (`client_secret_basic`) or `client_id` alone (a
  *   public client).
@@ -45,7 +47,7 @@ import type { OAuthAgentBindingRow, OAuthResourceRow } from '../../repositories/
 import { CONSENT_PAGE_COOKIE, type ConsentService } from '../../services/consent/consent.service.js';
 import { OAuthError } from '../../services/oauth/oauth-validation.js';
 import { oauthBrowserCookieName, type OAuthBrowserOutcome, type OAuthClientCredentials, type OAuthService } from '../../services/oauth/oauth.service.js';
-import { CONSENT_PAGE_CSP, renderConsentOutcome } from '../consent/page.js';
+import { CONSENT_PAGE_CSP, renderConsentOutcome, renderReturnToApp } from '../consent/page.js';
 
 /** What a management request is about to do, for `authorize`. */
 export type OAuthRouteAction =
@@ -228,10 +230,12 @@ const oauthAuthorizationServerRoutes: FastifyPluginAsync<OAuthRouteOptions> = as
     pageHeaders(reply).code(outcome.status).send(renderConsentOutcome('Sign-in could not continue', outcome.description, `oauth-error-${outcome.error}`));
   const forgetBrowser = (reply: FastifyReply, authorizationId: string): FastifyReply =>
     reply.header('set-cookie', `${oauthBrowserCookieName(authorizationId)}=; Path=/oauth/authorize; HttpOnly; SameSite=Lax; Max-Age=0${secure ? '; Secure' : ''}`);
-  const answer = async (reply: FastifyReply, outcome: OAuthBrowserOutcome, authorizationId: string | undefined): Promise<FastifyReply> => {
+  /** `afterConsentForm`: the browser comes from the consent page's form post, so it is forwarded by a page, not redirected (renderReturnToApp). */
+  const answer = async (reply: FastifyReply, outcome: OAuthBrowserOutcome, authorizationId: string | undefined, afterConsentForm = false): Promise<FastifyReply> => {
     if (outcome.kind === 'error') return errorPage(reply, outcome);
     if (outcome.kind === 'redirect') {
       if (authorizationId !== undefined) forgetBrowser(reply, authorizationId);
+      if (afterConsentForm) return pageHeaders(reply).code(200).send(renderReturnToApp(outcome.url));
       return reply.header('cache-control', 'no-store').header('referrer-policy', 'no-referrer').redirect(outcome.url, 303);
     }
     // On to the consent page: its session starts here, as a consent pass would start it.
@@ -264,7 +268,7 @@ const oauthAuthorizationServerRoutes: FastifyPluginAsync<OAuthRouteOptions> = as
   fastify.get('/oauth/authorize/consented', async (request, reply) => {
     const { authorization } = (request.query ?? {}) as { authorization?: unknown };
     const outcome = await oauth.completeConsent({ authorizationId: authorization, cookies: readCookies(request.headers.cookie) }, request.id);
-    return answer(reply, outcome, typeof authorization === 'string' ? authorization : undefined);
+    return answer(reply, outcome, typeof authorization === 'string' ? authorization : undefined, true);
   });
 
   // ------------------------------------------------------------ token, revocation, introspection

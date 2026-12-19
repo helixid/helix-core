@@ -5,7 +5,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { errorHandler } from '../../../src/middleware/errorHandler.js';
 import consentRoutes, { readCookie } from '../../../src/routes/consent/index.js';
-import { CONSENT_PAGE_CSP, escapeHtml, formatUtc, renderConsentOutcome, renderConsentPage, renderStartAtService } from '../../../src/routes/consent/page.js';
+import { CONSENT_PAGE_CSP, escapeHtml, formatUtc, renderConsentOutcome, renderConsentPage, renderReturnToApp, renderStartAtService } from '../../../src/routes/consent/page.js';
 import { CONSENT_PAGE_COOKIE } from '../../../src/services/consent/consent.service.js';
 import { AGENT, API, SERVICE, consentWorld, type ConsentWorld } from '../services/consent/harness.js';
 
@@ -279,5 +279,14 @@ describe('consent routes', () => {
     expect(renderStartAtService('Shop', null)).not.toContain('class="button"');
     expect(renderStartAtService('Shop', 'https://shop.example/a')).toContain('<a class="button" href="https://shop.example/a" data-testid="consent-start-link">Go to Shop</a>');
     expect(html).not.toContain('<script');
+  });
+
+  it('forwards to an app on another origin by a page, its address escaped in both the refresh and the link', () => {
+    const forward = renderReturnToApp('https://app.example/cb?code=a&state=x"><script>alert(1)</script>');
+    const escaped = 'https://app.example/cb?code=a&amp;state=x&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;';
+    expect(forward).toContain(`<meta http-equiv="refresh" content="0; url=${escaped}">`);
+    expect(forward).toContain(`<a class="button" href="${escaped}" data-testid="oauth-return-link">Continue</a>`);
+    expect(forward).toContain('<h1 data-testid="oauth-return">Returning you to the app</h1>');
+    expect(forward).not.toContain('<script');
   });
 });

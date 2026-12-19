@@ -107,6 +107,21 @@ const pathOf = (url: string): string => {
   const parsed = new URL(url, API);
   return `${parsed.pathname}${parsed.search}`;
 };
+/**
+ * Back from the consent page, the browser is forwarded by a page (meta refresh and a link), not a redirect: a browser
+ * holds a redirect after the page's form post to its `form-action 'self'`, and the client is on another origin.
+ */
+const forwardedTo = (done: LightMyRequestResponse): URL => {
+  expect(done.statusCode).toBe(200);
+  expect(done.headers['content-security-policy']).toContain("form-action 'self'");
+  expect(done.headers['cache-control']).toBe('no-store');
+  expect(done.headers['referrer-policy']).toBe('no-referrer');
+  expect(done.body).toContain('data-testid="oauth-return"');
+  const href = /<a class="button" href="([^"]+)" data-testid="oauth-return-link">/.exec(done.body)![1]!;
+  const refresh = /<meta http-equiv="refresh" content="0; url=([^"]+)">/.exec(done.body)![1]!;
+  expect(refresh).toBe(href);
+  return new URL(href.replace(/&amp;/g, '&'));
+};
 
 async function setUp(served: Served, clientOverrides: Record<string, unknown> = {}) {
   const registered = await served.app.inject({
@@ -164,9 +179,9 @@ async function browserSignIn(served: Served, clientId: string, userId = 'user-1'
   const consented = approved.headers.location as string;
   expect(consented.startsWith(`${API}/oauth/authorize/consented?authorization=${authorizationId}`)).toBe(true);
   const done = await server.inject({ method: 'GET', url: pathOf(consented), headers: { cookie: browserCookie } });
-  expect(done.statusCode).toBe(303);
+  const callback = forwardedTo(done);
   expect(rawSetCookie(done)).toContain(`helix_oauth_${authorizationId}=; Path=/oauth/authorize; HttpOnly; SameSite=Lax; Max-Age=0`);
-  return { callback: new URL(done.headers.location as string), authorizationId, consentPage: html };
+  return { callback, authorizationId, consentPage: html };
 }
 
 const tokenRequest = (server: FastifyInstance, fields: Record<string, string>, headers: Record<string, string> = {}) =>
@@ -244,7 +259,7 @@ describe('OAuth authorization server routes', { timeout: 60_000 }, () => {
     const pageToken = /name="pageToken" value="([^"]+)"/.exec(page.body)![1]!;
     const denied = await served.app.inject({ method: 'POST', url: `${consentPath}/deny`, headers: { ...FORM, cookie: consentCookie }, payload: form({ pageToken }) });
     const done = await served.app.inject({ method: 'GET', url: pathOf(denied.headers.location as string), headers: { cookie: browserCookie } });
-    const callback = new URL(done.headers.location as string);
+    const callback = forwardedTo(done);
     expect(callback.searchParams.get('error')).toBe('access_denied');
     expect(callback.searchParams.get('state')).toBe('xyz');
   });
