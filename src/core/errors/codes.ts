@@ -175,6 +175,14 @@ export const ErrorCodes = {
   CONSENT_SERVICE_UNKNOWN: 'CONSENT_SERVICE_UNKNOWN',
   USER_KEY_NOT_SIGNABLE: 'USER_KEY_NOT_SIGNABLE',
 
+  // The OAuth authorization server for MCP clients: managing registrations
+  // (the OAuth protocol endpoints answer with RFC 6749 error bodies instead).
+  OAUTH_CONFIGURATION_INVALID: 'OAUTH_CONFIGURATION_INVALID',
+  OAUTH_RESOURCE_INVALID: 'OAUTH_RESOURCE_INVALID',
+  OAUTH_RESOURCE_NOT_FOUND: 'OAUTH_RESOURCE_NOT_FOUND',
+  OAUTH_RESOURCE_CONFLICT: 'OAUTH_RESOURCE_CONFLICT',
+  OAUTH_BINDING_NOT_FOUND: 'OAUTH_BINDING_NOT_FOUND',
+
   // KYA-OS story C-E: key rotation; lost-key recovery waits for story L3-H
   KEY_RECOVERY_UNAVAILABLE: 'KEY_RECOVERY_UNAVAILABLE',
 } as const;

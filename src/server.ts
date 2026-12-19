@@ -68,6 +68,11 @@ import { UserKeyService, userKeyGrantsFrom } from './services/consent/user-key.s
 import { ConsentService } from './services/consent/consent.service.js';
 import { consentAgentName, consentAgentScopes, consentServiceDirectory } from './services/consent/directory.js';
 import consentRoutes from './routes/consent/index.js';
+import { OAuthRepository } from './repositories/oauth.repository.js';
+import { OAuthService } from './services/oauth/oauth.service.js';
+import { createOAuthSigningKey } from './services/oauth/oauth-keys.js';
+import { oauthAgentPort, oauthConsentPort, oauthGrantPort } from './services/oauth/oauth-adapters.js';
+import oauthAuthorizationServerRoutes from './routes/oauth/index.js';
 
 const config = loadConfigFromEnv();
 const storageAdapter =
@@ -283,6 +288,27 @@ const consentService = new ConsentService({
   requestTtlSeconds: config.CONSENT_REQUEST_TTL_SECONDS,
   maxWindowSeconds: config.CONSENT_MAX_WINDOW_SECONDS,
 });
+// The OAuth authorization server for MCP clients: a client gets a Helix-held agent per user and
+// service, and its access tokens stand on a consent grant the user signs on the consent page.
+// Production refuses to start without HELIX_OAUTH_SIGNING_KEY; elsewhere a per-process key is used.
+const oauthService = new OAuthService({
+  repo: new OAuthRepository(prisma, sqlite),
+  signingKey: createOAuthSigningKey(config),
+  issuer: config.API_BASE_URL,
+  resolveDid: resolvePublicDid,
+  agents: oauthAgentPort({ custody: custodyService, credentials: credentialService }),
+  grants: oauthGrantPort({ credentials: credentialService, consent: consentService }),
+  consent: oauthConsentPort(consentService),
+  serviceOf: consentServiceDirectory({ services: serviceRepository, custody: custodyService }),
+  audit: auditTrail,
+  registrationEnabled: config.HELIX_OAUTH_DCR_ENABLED,
+  accessTokenTtlSeconds: config.HELIX_OAUTH_ACCESS_TOKEN_TTL_SECONDS,
+  refreshTokenTtlDays: config.HELIX_OAUTH_REFRESH_TOKEN_TTL_DAYS,
+  authorizationTtlSeconds: config.HELIX_OAUTH_AUTHORIZATION_TTL_SECONDS,
+  codeTtlSeconds: config.HELIX_OAUTH_CODE_TTL_SECONDS,
+  clientIdleDays: config.HELIX_OAUTH_CLIENT_IDLE_DAYS,
+  maxGrantWindowSeconds: config.CONSENT_MAX_WINDOW_SECONDS,
+});
 // An agent's card carries its active capability attestations; it has no identity credential.
 const agentCardDetails = credentialCardDetails(vcService);
 
@@ -451,6 +477,15 @@ await app.register(consentRoutes, {
   adminApiKey: config.HELIX_ADMIN_API_KEY,
   secureCookie: config.API_BASE_URL.startsWith('https:'),
 });
+// The OAuth authorization server: /.well-known/oauth-authorization-server, /oauth/*, and the
+// admin-key management of resources and bindings under /v1/oauth. Introspection has no
+// authorizer here, so it refuses every caller (resource servers check tokens against the JWKS).
+await app.register(oauthAuthorizationServerRoutes, {
+  oauth: oauthService,
+  consent: consentService,
+  adminApiKey: config.HELIX_ADMIN_API_KEY,
+  secureCookie: config.API_BASE_URL.startsWith('https:'),
+});
 // KYA-OS story C-A: /{path}/did.json, /{path}/card.json and /.well-known/kya-os-card.json; after the static routes, so the wildcard never shadows them.
 await app.register(entityCardRoutes, { source: createEntityCardSource({ host: config.DID_DOMAIN, didRepository, services: serviceRepository, details: (did) => custodyService.cardDetails(did), credentials: agentCardDetails }) });
 
@@ -458,6 +493,7 @@ const shutdown = async (): Promise<void> => {
   app.log.info('Helix ID API shutting down...');
   await custodyRecheck.stop();
   userKeyService.stopShredding();
+  oauthService.stopSweeping();
   await app.close();
   statusListPublisher.stopRefresh();
   await revocationSignals.close();
@@ -475,6 +511,7 @@ const start = async (): Promise<void> => {
     await app.listen({ port: config.PORT, host: '0.0.0.0' });
     if (config.CUSTODY_RECHECK_ENABLED) custodyRecheck.start();
     if (config.USER_KEY_SHRED_INTERVAL_SECONDS > 0) userKeyService.startShredding(config.USER_KEY_SHRED_INTERVAL_SECONDS * 1000);
+    if (config.HELIX_OAUTH_SWEEP_INTERVAL_SECONDS > 0) oauthService.startSweeping(config.HELIX_OAUTH_SWEEP_INTERVAL_SECONDS * 1000);
   } catch (err) {
     app.log.error(err);
     process.exit(1);
