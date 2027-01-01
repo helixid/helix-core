@@ -31,6 +31,7 @@
 
 import type { FastifyPluginAsync } from 'fastify';
 import { kyaos } from '@helixid/sdk-js';
+import { getOutboundFetch, type OutboundResponse } from '../../core/net/outbound.js';
 
 const { verifier } = kyaos;
 
@@ -46,7 +47,10 @@ export interface VerifyRouteOptions {
   maxChainLength?: number | undefined;
   /** The replay store; default one in memory for this process. Share a Redis store across API instances. */
   nonceStore?: VerifyNonceStore | undefined;
-  /** How DID documents, status lists and cards are fetched; default the global `fetch`, `https:` only. */
+  /**
+   * How DID documents, status lists and cards are fetched; default `getOutboundFetch()` (SafeFetch). The caller of
+   * this route chooses the URLs, so a replacement must enforce SafeFetch's rules itself; never pass the global `fetch`.
+   */
   fetch?: ((url: string) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>) | undefined;
   /** Development only: read `http:` on loopback hosts. */
   allowLoopbackHttp?: boolean | undefined;
@@ -117,41 +121,42 @@ export function readableUrl(url: string, allowLoopbackHttp: boolean): string | u
   return parsed.protocol === 'http:' && loopback && allowLoopbackHttp ? parsed.toString() : undefined;
 }
 
+/** What a caller is told of any failed read, whatever the cause. */
+const UNREADABLE = 'the document could not be read';
+
 const DID_ARRAY = { type: 'array', items: { type: 'string', pattern: '^did:' } } as const;
 
 const verifyRoutes: FastifyPluginAsync<VerifyRouteOptions> = async (fastify, options) => {
   const clock = options.clock ?? Date.now;
   const nonceStore = options.nonceStore ?? memoryNonceStore(clock);
   const allowLoopbackHttp = options.allowLoopbackHttp ?? false;
-  const doFetch = options.fetch ?? ((url: string): Promise<Response> => fetch(url));
+  // Looked up on each read, so `setOutboundFetch` applies to a server that is already running.
+  const doFetch = options.fetch ?? ((url: string): Promise<OutboundResponse> => getOutboundFetch()(url));
+  /**
+   * One read of a URL the caller influences. The body is parsed here and every failure is the same error: the
+   * verifier puts error messages in its answer, where a parser's message quotes the body and a connection's says
+   * what is listening. The cause goes to the log instead.
+   */
+  const read = async (url: string): Promise<OutboundResponse> => {
+    try {
+      const target = readableUrl(url, allowLoopbackHttp);
+      if (target === undefined) throw new Error('only https: URLs are read');
+      const response = await doFetch(target);
+      const body = response.ok ? await response.json() : undefined;
+      return { ok: response.ok, status: response.status, json: async () => body };
+    } catch (error) {
+      fastify.log.debug({ err: error, url }, 'verify: a document could not be read');
+      throw new Error(UNREADABLE);
+    }
+  };
   const fetchJson = async (url: string): Promise<unknown> => {
-    const target = readableUrl(url, allowLoopbackHttp);
-    if (target === undefined) throw new Error(`refusing to fetch ${url}: only https: URLs are read`);
-    const response = await doFetch(target);
-    if (!response.ok) throw new Error(`${url} answered ${response.status}`);
+    const response = await read(url);
+    if (!response.ok) throw new Error(UNREADABLE);
     return response.json();
   };
-  const resolveDid =
-    options.resolveDid ??
-    verifier.createDidResolver({
-      fetch: async (url: string) => {
-        const target = readableUrl(url, allowLoopbackHttp);
-        // A URL that is not read is refused here; the verifier reports the DID unresolved.
-        if (target === undefined) throw new Error(`refusing to fetch ${url}: only https: URLs are read`);
-        return doFetch(target);
-      },
-    });
+  const resolveDid = options.resolveDid ?? verifier.createDidResolver({ fetch: read });
   // Every list's proof is verified, by its issuer's assertionMethod key, before any bit is read (story L3-C).
-  const fetchStatusList =
-    options.fetchStatusList ??
-    verifier.createStatusListFetcher({
-      fetch: async (url) => {
-        const target = readableUrl(url, allowLoopbackHttp);
-        if (target === undefined) throw new Error(`refusing to fetch ${url}: only https: URLs are read`);
-        return doFetch(target);
-      },
-      resolveDid,
-    });
+  const fetchStatusList = options.fetchStatusList ?? verifier.createStatusListFetcher({ fetch: read, resolveDid });
   const statusCache = options.statusCache ?? new verifier.StatusCache({ clock });
   const seams: kyaos.verifier.VerifierSeams = {
     resolveDid,

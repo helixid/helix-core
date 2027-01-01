@@ -182,12 +182,12 @@ describe('attestations', () => {
     const app = makeApp();
     const { agentDid } = await onboard(app, ['read:orders']);
     const url = `/v1/agents/${encodeURIComponent(agentDid)}/attestations`;
-    const issued = await app.inject({ method: 'POST', url, headers: admin, payload: { capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z' } });
+    const issued = await app.inject({ method: 'POST', url, headers: admin, payload: { capability: 'read:catalog', validUntil: '2099-01-01T00:00:00Z' } });
     expect(issued.statusCode).toBe(201);
-    expect(issued.json().attestation).toMatchObject({ issuer: ISSUER_DID, validUntil: '2027-01-01T00:00:00.000Z', credentialSubject: { id: agentDid, capability: 'read:catalog', maxDelegationDepth: 0 } });
+    expect(issued.json().attestation).toMatchObject({ issuer: ISSUER_DID, validUntil: '2099-01-01T00:00:00.000Z', credentialSubject: { id: agentDid, capability: 'read:catalog', maxDelegationDepth: 0 } });
     const ownerSigner = new EnvSigner({ did: OWNER_DID, envVar: 'K', env: { K: OWNER_KEY } });
     const signed = await buildCapabilityAttestation(
-      { subjectDid: agentDid, capability: 'write:orders', validUntil: '2027-01-01T00:00:00Z', statusEntry: { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '77', statusListCredential: LIST_URL } },
+      { subjectDid: agentDid, capability: 'write:orders', validUntil: '2099-01-01T00:00:00Z', statusEntry: { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '77', statusListCredential: LIST_URL } },
       ownerSigner,
     );
     const kept = await app.inject({ method: 'POST', url, headers: admin, payload: { attestation: signed } });
@@ -211,7 +211,7 @@ describe('grants (delegation hops)', () => {
     // The child's attestations say what it may claim; authority arrives as hops.
     expect(child.attestations[0]!['issuer']).toBe(ISSUER_DID);
 
-    const rootHop = await handOff(app, parent.agentDid, { allowedAction: ['read:orders', 'write:orders'], caveats: [{ type: 'MaxAmount', limit: '100', currency: 'USD' }], validUntil: '2027-01-01T00:00:00Z' });
+    const rootHop = await handOff(app, parent.agentDid, { allowedAction: ['read:orders', 'write:orders'], caveats: [{ type: 'MaxAmount', limit: '100', currency: 'USD' }], validUntil: '2099-01-01T00:00:00Z' });
     expect(isDelegationHop(rootHop)).toBe(true);
 
     const hop = await app.inject({ method: 'POST', url: `/v1/grants/${encodeURIComponent(rootHop.id)}/hops`, headers: admin, payload: { invoker: child.agentDid, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '50', currency: 'USD' }] } });
@@ -230,7 +230,7 @@ describe('grants (delegation hops)', () => {
     };
     expect(await refused({ invoker: grandchild.agentDid, allowedAction: ['read:orders', 'write:orders'], caveats: [{ type: 'MaxAmount', limit: '1', currency: 'USD' }] })).toContain('allowedAction escalation');
     expect(await refused({ invoker: grandchild.agentDid, allowedAction: ['read:orders'] })).toContain('caveat "MaxAmount"');
-    expect(await refused({ invoker: grandchild.agentDid, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '1', currency: 'USD' }], validUntil: '2028-01-01T00:00:00Z' })).toContain('validUntil broadened');
+    expect(await refused({ invoker: grandchild.agentDid, allowedAction: ['read:orders'], caveats: [{ type: 'MaxAmount', limit: '1', currency: 'USD' }], validUntil: '2100-01-01T00:00:00Z' })).toContain('validUntil broadened');
     expect(await refused({ invoker: grandchild.agentDid, allowedAction: 'read:orders' })).toContain('allowedAction');
     expect(await refused({ invoker: grandchild.agentDid, allowedAction: ['read:orders'], caveats: 'none' })).toContain('caveats');
     expect(await refused({ allowedAction: ['read:orders'] })).toContain('invoker');

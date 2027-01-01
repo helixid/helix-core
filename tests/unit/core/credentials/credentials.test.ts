@@ -53,7 +53,7 @@ function entry(index: number): BitstringStatusEntry {
 
 describe('windowVerdict and clockSkewMs', () => {
   it('holds each bound with the clock tolerance and fails closed on a malformed or offset-less date', () => {
-    expect(windowVerdict('2026-01-01T00:00:00Z', '2027-01-01T00:00:00Z', NOW)).toBe('inside');
+    expect(windowVerdict('2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z', NOW)).toBe('inside');
     expect(windowVerdict(undefined, undefined, NOW)).toBe('inside');
     expect(windowVerdict(undefined, '2026-05-31T23:59:00Z', NOW)).toBe('inside');
     expect(windowVerdict(undefined, '2026-05-31T23:57:00Z', NOW)).toBe('expired');
@@ -75,7 +75,7 @@ describe('identity credential', () => {
   const input = { agentDid: agent.did, name: 'orders-agent', ownerDid: owner.did, statusEntry: entry(1), validFrom: '2026-01-01T00:00:00Z' };
 
   it('carries the agent DID, name and responsible party, no scopes, and verifies', async () => {
-    const identity = await buildIdentityCredential({ ...input, validUntil: '2027-01-01T00:00:00Z', id: 'urn:uuid:x', proofCreated: '2026-01-01T00:00:00Z' }, helix.signer);
+    const identity = await buildIdentityCredential({ ...input, validUntil: '2099-01-01T00:00:00Z', id: 'urn:uuid:x', proofCreated: '2026-01-01T00:00:00Z' }, helix.signer);
     expect(identity.type).toEqual(['VerifiableCredential', 'AgentIdentityCredential']);
     expect(identity.credentialSubject).toEqual({ id: agent.did, name: 'orders-agent', responsibleParty: owner.did });
     expect(identity.issuer).toBe(helix.did);
@@ -111,7 +111,7 @@ describe('identity credential', () => {
 });
 
 describe('identity verification credential (KYC/KYB)', () => {
-  const input = { subjectDid: owner.did, subjectType: 'organization' as const, verificationLevel: 'enhanced' as const, validUntil: '2027-01-01T00:00:00Z', statusEntry: entry(2) };
+  const input = { subjectDid: owner.did, subjectType: 'organization' as const, verificationLevel: 'enhanced' as const, validUntil: '2099-01-01T00:00:00Z', statusEntry: entry(2) };
 
   it('states the fact and level only and verifies', async () => {
     const credential = await buildIdentityVerificationCredential({ ...input, provider: 'kyb.example', id: 'urn:uuid:v', validFrom: '2026-01-01T00:00:00Z', proofCreated: '2026-01-01T00:00:00Z' }, helix.signer);
@@ -131,13 +131,13 @@ describe('identity verification credential (KYC/KYB)', () => {
     expect(await verifyIdentityVerificationCredential({ ...credential, type: ['VerifiableCredential'] }, resolve)).toMatchObject({ ok: false, reason: 'schema_invalid' });
     expect(await verifyIdentityVerificationCredential(null, resolve)).toMatchObject({ ok: false, reason: 'schema_invalid' });
     expect(await verifyIdentityVerificationCredential(credential, resolve, { subjectDid: agent.did })).toMatchObject({ ok: false, reason: 'subject_mismatch' });
-    expect(await verifyIdentityVerificationCredential(credential, resolve, { now: Date.parse('2028-01-01T00:00:00Z') })).toMatchObject({ ok: false, reason: 'credential_expired' });
+    expect(await verifyIdentityVerificationCredential(credential, resolve, { now: Date.parse('2100-01-01T00:00:00Z') })).toMatchObject({ ok: false, reason: 'credential_expired' });
     expect(await verifyIdentityVerificationCredential({ ...credential, issuer: stranger.did }, resolve)).toMatchObject({ ok: false, reason: 'proof_issuer_mismatch' });
   });
 });
 
 describe('capability attestation', () => {
-  const input = { subjectDid: agent.did, capability: 'read:orders', validUntil: '2026-12-31T00:00:00Z', statusEntry: entry(3), validFrom: '2026-01-01T00:00:00Z' };
+  const input = { subjectDid: agent.did, capability: 'read:orders', validUntil: '2098-12-31T00:00:00Z', statusEntry: entry(3), validFrom: '2026-01-01T00:00:00Z' };
 
   it('names the agent and one capability, signed by the owner or by Helix', async () => {
     const byOwner = await buildCapabilityAttestation({ ...input, id: 'urn:uuid:a', proofCreated: '2026-01-01T00:00:00Z' }, owner.signer);
@@ -165,7 +165,7 @@ describe('capability attestation', () => {
     expect(await at({ trustedIssuers: [helix.did] })).toMatchObject({ ok: false, reason: 'issuer_untrusted' });
     expect(await at({ trustedIssuers: [helix.did, owner.did] })).toMatchObject({ ok: true });
     expect(await at({ trustedIssuers: '*' })).toMatchObject({ ok: true });
-    expect(await at({ now: Date.parse('2027-06-01T00:00:00Z') })).toMatchObject({ ok: false, reason: 'credential_expired' });
+    expect(await at({ now: Date.parse('2099-06-01T00:00:00Z') })).toMatchObject({ ok: false, reason: 'credential_expired' });
     expect(await verifyCapabilityAttestation({ ...attestation, issuer: helix.did }, resolve, { now: NOW })).toMatchObject({ ok: false, reason: 'proof_issuer_mismatch' });
     const list = setBit(createStatusList(64), 3, 1);
     expect(await at({ statusList: { credentialSubject: { encodedList: list } } })).toMatchObject({ ok: false, reason: 'credential_revoked' });
@@ -187,7 +187,7 @@ describe('capability attestation', () => {
 });
 
 describe('delegation hop', () => {
-  const root = { invoker: agent.did, invocationTarget: 'did:web:service.example', allowedAction: ['read:orders'], validUntil: '2027-01-01T00:00:00Z', statusEntry: entry(7) };
+  const root = { invoker: agent.did, invocationTarget: 'did:web:service.example', allowedAction: ['read:orders'], validUntil: '2099-01-01T00:00:00Z', statusEntry: entry(7) };
 
   it('builds the §6.10 shape with the capability id as the VC id and verifies its proof', async () => {
     const hop = await buildDelegationHop(rootHopInput({ ...root, caveats: [{ type: 'MaxAmount', limit: '10', currency: 'USD' }], validFrom: '2026-01-01T00:00:00Z', id: 'urn:zcap:root', proofCreated: '2026-01-01T00:00:00Z' }), owner.signer);
@@ -250,8 +250,8 @@ describe('card level (story C-B)', () => {
 
   it('sorts a card\'s capabilities into verified and unverified', async () => {
     const validFrom = '2026-01-01T00:00:00Z';
-    const read = await buildCapabilityAttestation({ subjectDid: agent.did, capability: 'read:orders', validUntil: '2026-12-31T00:00:00Z', statusEntry: entry(11), validFrom }, helix.signer);
-    const write = await buildCapabilityAttestation({ subjectDid: agent.did, capability: 'write:orders', validUntil: '2026-12-31T00:00:00Z', statusEntry: entry(12), validFrom }, owner.signer);
+    const read = await buildCapabilityAttestation({ subjectDid: agent.did, capability: 'read:orders', validUntil: '2098-12-31T00:00:00Z', statusEntry: entry(11), validFrom }, helix.signer);
+    const write = await buildCapabilityAttestation({ subjectDid: agent.did, capability: 'write:orders', validUntil: '2098-12-31T00:00:00Z', statusEntry: entry(12), validFrom }, owner.signer);
     const expired = await buildCapabilityAttestation({ subjectDid: agent.did, capability: 'write:orders', validUntil: '2026-02-01T00:00:00Z', statusEntry: entry(13), validFrom }, helix.signer);
     const capabilities = [attestedCapabilityEntry('read:orders', [read]), attestedCapabilityEntry('write:orders', [expired, write]), 'handshake'];
     expect(capabilities.map(capabilityName)).toEqual(['read:orders', 'write:orders', 'handshake']);
