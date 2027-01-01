@@ -156,8 +156,8 @@ const MARK =
   `M53,33.3 L53,55.223 A30.6,30.6 0 0 0 70.387,82.824 L129.613,111.176 A30.6,30.6 0 0 1 147,138.777 L147,166.7` +
   `M45.3,33.3 L45.3,55.223 A38.3,38.3 0 0 0 67.062,89.769 L126.288,118.122 A22.9,22.9 0 0 1 139.3,138.777 L139.3,166.7"/></svg>`;
 
-function shell(title: string, body: string, foot = ''): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">` +
+function shell(title: string, body: string, foot = '', head = ''): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${head}` +
     `<title>${escapeHtml(title)}</title><style>${STYLE}</style></head><body><main>` +
     `<div class="brand"><span class="brand-mark">${MARK}HELIX ID</span><span class="secure">${ICON.lock}Secure consent</span></div>` +
     `<div class="card">${body}</div>${foot === '' ? '' : `<p class="foot">${foot}</p>`}</main></body></html>`;
@@ -175,6 +175,19 @@ export function formatUtc(time: number | string): string {
 function durationText(choice: ConsentPage['durations'][number]): { name: string; detail: string } {
   if (choice.value === 'once') return { name: 'Just this once', detail: '5 minutes' };
   return { name: choice.value === 'window' ? 'Longest offered' : choice.label, detail: `until ${formatUtc(choice.validUntil)}` };
+}
+
+/**
+ * For a request Helix made for an OAuth client: the app as it named itself
+ * (never verified) and where the browser goes back to, so the user can tell
+ * a look-alike app from the one they meant to connect.
+ */
+function clientNote(client: { name: string; redirectHost: string } | undefined): string {
+  if (client === undefined) return '';
+  return (
+    `<div class="note" data-testid="consent-client">${ICON.agent}<span><strong>${escapeHtml(client.name)}</strong> (an unverified app) will receive this access ` +
+    `and you will return to <strong data-testid="consent-client-host">${escapeHtml(client.redirectHost)}</strong>. Allow it only if you started this from that app.</span></div>`
+  );
 }
 
 export function renderConsentPage(page: ConsentPage, actionBase: string): string {
@@ -212,6 +225,7 @@ export function renderConsentPage(page: ConsentPage, actionBase: string): string
       `<span class="party">${logo === undefined ? escapeHtml([...page.serviceName.trim()][0] ?? '') : `<img src="${escapeHtml(logo)}" alt="">`}</span></div>` +
       `<h1 data-testid="consent-title">${service}</h1>` +
       `<p><strong data-testid="consent-agent">${agent}</strong> asks to act for you at <strong>${service}</strong> with:</p></header>` +
+      clientNote(request.display?.client) +
       `<h2>Permissions</h2><ul class="scopes" data-testid="consent-scopes">${scopes}</ul>` +
       `<p class="muted">Switch off anything you do not want to allow.</p>` +
       form(
@@ -241,6 +255,25 @@ export function renderStartAtService(serviceName: string, returnUrl: string | nu
     `<div class="outcome"><div class="badge">${ICON.start}</div><h1 data-testid="consent-start-at-service">Start at ${escapeHtml(serviceName)}</h1>` +
       `<p>This page opens from ${escapeHtml(serviceName)}, after you sign in there. Go back to the agent or to ${escapeHtml(serviceName)} and follow its link again.</p>` +
       `${link}</div>`,
+  );
+}
+
+/**
+ * The step back to an app on another origin after the page's own form post
+ * (HelixID OAuth: the client's redirect_uri with a code or an error). Not a
+ * redirect: browsers hold every redirect after a form post to the page's
+ * `form-action 'self'`, and the app is elsewhere. A meta refresh is a new
+ * navigation, so it goes; the link is there for a browser that does not
+ * follow it.
+ */
+export function renderReturnToApp(url: string): string {
+  const href = escapeHtml(url);
+  return shell(
+    'Returning you to the app',
+    `<div class="outcome"><div class="badge ok">${ICON.ok}</div><h1 data-testid="oauth-return">Returning you to the app</h1>` +
+      `<p>If nothing happens, continue yourself.</p><p><a class="button" href="${href}" data-testid="oauth-return-link">Continue</a></p></div>`,
+    '',
+    `<meta http-equiv="refresh" content="0; url=${href}">`,
   );
 }
 

@@ -46,6 +46,19 @@ export interface ConsentDisplay {
   serviceName?: string | undefined;
   logoUrl?: string | undefined;
   agentName?: string | undefined;
+  /**
+   * A request Helix made itself for an OAuth client (the OAuth authorization
+   * server): the client as it registered, never verified, and the host the
+   * browser returns to. Only such a request opens without a consent pass.
+   */
+  client?: ConsentClientDisplay | undefined;
+}
+
+/** An OAuth client as the consent page names it. */
+export interface ConsentClientDisplay {
+  name: string;
+  redirectHost: string;
+  verified: false;
 }
 
 export interface ConsentRequestRow {

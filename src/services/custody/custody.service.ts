@@ -1151,6 +1151,16 @@ export class CustodyService implements CustodialKeys {
   }
 
   /** Whether `did` is an active agent created through the custody routes, whoever holds its key. */
+  /**
+   * An agent Helix may still act for: active, and not revoked (revoking keeps
+   * the record active but deactivates the DID, see `revokeAgent`).
+   */
+  async isLiveAgent(did: string): Promise<boolean> {
+    const record = await this.options.records.findRecord(did);
+    if (record?.subjectType !== 'agent' || record.status !== 'active') return false;
+    return (await this.revocationOf(record)) === undefined;
+  }
+
   async isActiveAgent(did: string): Promise<boolean> {
     const record = await this.options.records.findRecord(did);
     return record?.subjectType === 'agent' && record.status === 'active';

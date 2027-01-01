@@ -832,6 +832,12 @@ export class CredentialService implements HopReissuer {
   }
 
   /** Everything Helix keeps for one agent, in issuance order: its capability attestations and the links given to it. */
+  /** One stored credential by id, with its status (revoked, expired or active); undefined when Helix has no copy. */
+  async storedCredential<T = Record<string, unknown>>(vcId: string): Promise<StoredCredential<T> | undefined> {
+    const record = await this.vcRepo.findByVcId(vcId);
+    return record ? stored<T>(record) : undefined;
+  }
+
   async listAgentCredentials(agentDid: string): Promise<AgentCredentials> {
     const records = [...(await this.vcRepo.findMany({ subjectDid: agentDid }))].sort(
       (a, b) => (a.createdAt?.getTime() ?? 0) - (b.createdAt?.getTime() ?? 0) || a.vcId.localeCompare(b.vcId),

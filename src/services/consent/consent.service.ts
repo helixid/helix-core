@@ -138,6 +138,25 @@ export interface CreatedConsentRequest {
 
 export type ConsentRequestState = 'pending' | 'approved' | 'denied' | 'expired';
 
+/** A consent request Helix makes for an OAuth client (`createHostedRequest`). */
+export interface HostedConsentRequestInput {
+  serviceDid: string;
+  /** The service's own id for its user, from the login assertion; only its hash is kept. */
+  serviceUserId: string;
+  agentDid: string;
+  scopes: readonly string[];
+  /** The longest the user may allow. */
+  validUntil: Date;
+  /** Branding from the provider's resource registration. */
+  display: { serviceName: string; logoUrl?: string | undefined };
+  /** The OAuth client, shown as unverified, and the host the browser returns to. */
+  client: { name: string; redirectHost: string };
+  /** Where the page sends the browser once the user decides. */
+  returnUrl: string;
+  /** Answer at once with a live grant that covers the request; default true. */
+  reuseLiveGrant?: boolean | undefined;
+}
+
 export interface ConsentRequestResult {
   id: string;
   status: ConsentRequestState;
@@ -366,8 +385,7 @@ export class ConsentService {
   /** `POST /v1/consent/requests`: a service's signed request carrying the unsigned root grant for one of its users. */
   async createRequest(jws: unknown, requestId: string): Promise<CreatedConsentRequest> {
     const claims = await this.#verify(jws, CONSENT_REQUEST_TYP, this.audiences.requests);
-    const now = this.#clock();
-    const grant = readUnsignedGrant(claims['grant'], now, this.#maxWindowSeconds);
+    const grant = readUnsignedGrant(claims['grant'], this.#clock(), this.#maxWindowSeconds);
     if (grant.invocationTarget !== claims.iss) {
       throw new HelixError(ErrorCode.CONSENT_REQUEST_INVALID, 'a service asks consent for itself: invocationTarget must be the signing service', 403);
     }
@@ -381,11 +399,98 @@ export class ConsentService {
     }
     const reuseLiveGrant = claims['reuseLiveGrant'];
     if (reuseLiveGrant !== undefined && typeof reuseLiveGrant !== 'boolean') invalid('reuseLiveGrant must be true or false');
-    const service = await this.#options.serviceOf(claims.iss);
-    if (service === undefined) {
-      throw new HelixError(ErrorCode.CONSENT_SERVICE_UNKNOWN, `${claims.iss} is not a service known to this deployment`, 403);
+    return this.#create(
+      {
+        serviceDid: claims.iss,
+        serviceUserId: userId as string,
+        grant,
+        display,
+        returnUrl,
+        challengeRef: challengeRef as string | undefined,
+        reuseLiveGrant: reuseLiveGrant === true,
+      },
+      requestId,
+    );
+  }
+
+  /**
+   * A consent request Helix makes itself, for the OAuth authorization server:
+   * the provider's login assertion already authenticated the service, so
+   * there is no signed request, but every other check of `createRequest`
+   * applies. A live grant that covers it answers it at once. The page then
+   * opens through {@link startHostedPage}, not a consent pass.
+   */
+  async createHostedRequest(input: HostedConsentRequestInput, requestId: string): Promise<CreatedConsentRequest> {
+    const grant = readUnsignedGrant(
+      {
+        validUntil: input.validUntil.toISOString(),
+        credentialSubject: { invoker: input.agentDid, invocationTarget: input.serviceDid, parentCapability: input.serviceDid, allowedAction: [...input.scopes] },
+      },
+      this.#clock(),
+      this.#maxWindowSeconds,
+    );
+    if (input.serviceUserId.length === 0 || input.serviceUserId.length > 256) invalid('serviceUserId must name the service user (1 to 256 characters)');
+    const client = input.client;
+    if (client.name.length === 0 || client.redirectHost.length === 0) invalid('the client needs a name and a redirect host');
+    const display: ConsentDisplay = {
+      serviceName: input.display.serviceName.slice(0, 120),
+      ...(input.display.logoUrl === undefined ? {} : { logoUrl: input.display.logoUrl }),
+      agentName: client.name.slice(0, 120),
+      client: { name: client.name.slice(0, 120), redirectHost: client.redirectHost.slice(0, 255), verified: false },
+    };
+    // The same rules as a service's own display (lengths, an https logo).
+    readDisplay({ serviceName: display.serviceName, agentName: display.agentName, logoUrl: display.logoUrl });
+    return this.#create(
+      {
+        serviceDid: input.serviceDid,
+        serviceUserId: input.serviceUserId,
+        grant,
+        display,
+        returnUrl: readReturnUrl(input.returnUrl),
+        challengeRef: undefined,
+        reuseLiveGrant: input.reuseLiveGrant ?? true,
+      },
+      requestId,
+    );
+  }
+
+  /**
+   * Starts the page session of a request Helix made for an OAuth client (the
+   * browser that just came back from the provider's login holds it): the
+   * route sets the cookie and sends the browser to the page. Any other
+   * request opens only with its service's consent pass.
+   */
+  async startHostedPage(id: string): Promise<{ pageToken: string; pageUrl: string }> {
+    const request = await this.#pending(id);
+    if (request.display?.client === undefined) {
+      throw new HelixError(ErrorCode.CONSENT_PASS_INVALID, 'This consent page opens only from the service', 403);
     }
-    await this.#options.authorizeRequest?.({ serviceDid: claims.iss, agentDid: grant.invoker });
+    const pageToken = randomBytes(32).toString('base64url');
+    const opened = await this.#options.repo.transitionRequest(id, 'pending', { pageTokenHash: sha256(pageToken) });
+    if (!opened) throw new HelixError(ErrorCode.CONSENT_REQUEST_CLOSED, 'This consent request is closed', 410);
+    return { pageToken, pageUrl: this.pageUrl(id) };
+  }
+
+  async #create(
+    input: {
+      serviceDid: string;
+      serviceUserId: string;
+      grant: UnsignedRootGrant;
+      display: ConsentDisplay | null;
+      returnUrl: string | null;
+      challengeRef: string | undefined;
+      reuseLiveGrant: boolean;
+    },
+    requestId: string,
+  ): Promise<CreatedConsentRequest> {
+    const { grant, display, returnUrl, challengeRef } = input;
+    const serviceDid = input.serviceDid;
+    const now = this.#clock();
+    const service = await this.#options.serviceOf(serviceDid);
+    if (service === undefined) {
+      throw new HelixError(ErrorCode.CONSENT_SERVICE_UNKNOWN, `${serviceDid} is not a service known to this deployment`, 403);
+    }
+    await this.#options.authorizeRequest?.({ serviceDid, agentDid: grant.invoker });
     const attested = await this.#options.agentScopesOf?.(grant.invoker);
     if (attested !== undefined) {
       const held = new Set(attested);
@@ -398,10 +503,10 @@ export class ConsentService {
     await this.#options.repo.expireRequests(new Date(now));
     const id = randomBytes(16).toString('base64url');
     const expiresAt = new Date(now + this.#requestTtlSeconds * 1000);
-    const serviceUserRef = serviceUserRefOf(claims.iss, userId as string);
+    const serviceUserRef = serviceUserRefOf(serviceDid, input.serviceUserId);
     await this.#options.repo.createRequest({
       id,
-      serviceDid: claims.iss,
+      serviceDid,
       serviceUserRef,
       agentDid: grant.invoker,
       grant,
@@ -411,22 +516,22 @@ export class ConsentService {
       display: display ?? (service.name === undefined ? null : { serviceName: service.name }),
       returnUrl,
       expiresAt,
-      challengeRefHash: challengeRef === undefined ? null : sha256(challengeRef as string),
+      challengeRefHash: challengeRef === undefined ? null : sha256(challengeRef),
     });
     this.#audit({
       eventType: 'consent.requested',
       action: { category: 'consent', name: 'requested' },
       outcome: 'succeeded',
       correlationId: requestId,
-      actor: publicDid(claims.iss),
+      actor: publicDid(serviceDid),
       resource: publicDid(grant.invoker),
       details: { family: 'consent', phase: 'requested', consentRef: id },
     });
     const created = { id, authorizationUrl: this.pageUrl(id), resultUrl: `${this.audiences.requests}/${id}`, expiresAt: seconds(expiresAt) };
-    if (reuseLiveGrant === true) {
+    if (input.reuseLiveGrant) {
       // The user the service just logged in already gave this agent a live grant that covers the request:
       // the request is answered with it, and no second Allow is asked for.
-      const covering = (await this.#userGrants(claims.iss, serviceUserRef, grant.invoker)).find((given) =>
+      const covering = (await this.#userGrants(serviceDid, serviceUserRef, grant.invoker)).find((given) =>
         grant.allowedAction.every((scope) => given.credentialSubject.allowedAction.includes(scope)),
       );
       if (covering !== undefined && (await this.#options.repo.transitionRequest(id, 'pending', { status: 'approved', decidedAt: new Date(now), consentId: covering.id }))) {
@@ -435,9 +540,9 @@ export class ConsentService {
           action: { category: 'consent', name: 'reused-grant' },
           outcome: 'succeeded',
           correlationId: requestId,
-          actor: publicDid(claims.iss),
+          actor: publicDid(serviceDid),
           responsibleParty: publicDid(covering.issuer),
-          resource: publicDid(claims.iss),
+          resource: publicDid(serviceDid),
           authorization: { source: 'delegation', decision: 'allowed', delegationRef: covering.id, scopeId: scopeReference(covering.credentialSubject.allowedAction) },
           details: { family: 'consent', phase: 'approved', consentRef: id },
         });

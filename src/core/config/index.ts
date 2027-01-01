@@ -157,6 +157,36 @@ export const ConfigSchema = z.object({
   CONSENT_MAX_WINDOW_SECONDS: z.coerce.number().int().min(60).max(5 * 365 * 86400).default(365 * 86400),
   USER_KEY_SHRED_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(86400).default(3600),
 
+  // The OAuth authorization server for MCP clients (oauthAuthorizationServerRoutes).
+  // Access tokens are JWTs signed with HELIX_OAUTH_SIGNING_KEY (Ed25519, hex),
+  // which must differ from HELIX_SIGNING_KEY and AUDIT_RECORDER_SIGNING_KEY.
+  // Unset outside production, a per-process key is generated (tokens then do
+  // not survive a restart); unset in production, registering the plugin fails.
+  HELIX_OAUTH_SIGNING_KEY: z
+    .string()
+    .refine(isSupportedEd25519PrivateKeyHex, { message: 'must be an Ed25519 private key in hex' })
+    .optional(),
+  // The signer's DID (default: did:key of the signing key) and key fragment
+  // (default oauth-1); tokens carry kid `<did>#<fragment>`.
+  HELIX_OAUTH_SIGNER_DID: z.string().regex(/^did:[^\r\n#]{3,}$/).optional(),
+  HELIX_OAUTH_SIGNING_KID: z.string().regex(/^[A-Za-z0-9._~-]{1,64}$/, 'must be 1 to 64 URL-safe characters').optional(),
+  // JSON array of retired Ed25519 public JWKs (each with its kid), still
+  // published in /oauth/jwks.json until the tokens they signed expire.
+  HELIX_OAUTH_PREVIOUS_PUBLIC_KEYS: z.string().optional(),
+  HELIX_OAUTH_ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(600),
+  HELIX_OAUTH_REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+  HELIX_OAUTH_AUTHORIZATION_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(600),
+  HELIX_OAUTH_CODE_TTL_SECONDS: z.coerce.number().int().min(10).max(600).default(60),
+  // Registered clients unused this many days are disabled (0: never).
+  HELIX_OAUTH_CLIENT_IDLE_DAYS: z.coerce.number().int().min(0).max(3650).default(90),
+  // How often the sweep expires unanswered authorizations and disables idle clients (0: off).
+  HELIX_OAUTH_SWEEP_INTERVAL_SECONDS: z.coerce.number().int().min(0).max(86400).default(300),
+  // Open dynamic client registration (RFC 7591) at /oauth/register.
+  HELIX_OAUTH_DCR_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((value) => value === 'true'),
+
   // Hosted accounts & auth (Item #1, see the hosted-instance design).
   // All optional/defaulted so self-hosted deployments (which don't use
   // accounts at all — HELIX_ADMIN_API_KEY covers the single operator) never
