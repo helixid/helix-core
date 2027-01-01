@@ -137,7 +137,7 @@ for (const [net, prefix] of [
   NON_PUBLIC.addSubnet(net, prefix, 'ipv4');
 }
 for (const [net, prefix] of [
-  ['::', 128], // unspecified
+  ['::', 96], // unspecified, and the deprecated IPv4-compatible form (::127.0.0.1)
   ['::1', 128], // loopback
   ['64:ff9b::', 96], // NAT64
   ['64:ff9b:1::', 48], // local-use NAT64

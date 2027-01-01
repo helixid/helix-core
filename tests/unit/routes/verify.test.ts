@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { gzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setOutboundFetch } from '../../../src/core/net/outbound.js';
+import { createSafeFetch, type TransportRequest, type TransportResponse } from '../../../src/core/net/safe-fetch.js';
 import { kyaos } from '@helixid/sdk-js';
 import { EnvSigner, buildDIDDocument, generateKeyPair, signDataIntegrity } from '../../../src/core/index.js';
 import verifyRoutes, { cardEndpointOf, memoryNonceStore, readableUrl, type VerifyRouteOptions } from '../../../src/routes/verify/index.js';
@@ -136,12 +138,12 @@ describe('POST /v1/verify', () => {
 });
 
 describe('POST /v1/verify default status and card seams', () => {
-  afterEach(() => vi.unstubAllGlobals());
+  afterEach(() => setOutboundFetch(undefined));
 
-  /** The fixture lists as their issuers publish them (signed Bitstring Status List v1.0, story L3-C), served by a stubbed global fetch. */
+  /** The fixture lists as their issuers publish them (signed Bitstring Status List v1.0, story L3-C), served by a stubbed outbound fetch. */
   const servedLists = (missing: string[] = []) => {
     const asked: string[] = [];
-    vi.stubGlobal('fetch', async (url: string) => {
+    setOutboundFetch(async (url) => {
       asked.push(url);
       const list = missing.includes(url) ? undefined : env.status_lists[url];
       const key = list && Object.values(env.keys).find((entry) => entry.did === list.issuer);
@@ -165,7 +167,7 @@ describe('POST /v1/verify default status and card seams', () => {
     return asked;
   };
 
-  it('fetches each status list over https with the global fetch; a DID document with no card service means no card', async () => {
+  it('fetches each status list over https with the outbound fetch; a DID document with no card service means no card', async () => {
     const asked = servedLists();
     const server = await start({ clock: () => NOW, resolveDid: fixtureSeams.resolveDid });
     const chain = valid.find((c) => c.name === 'two_hop_chain')!.input.chain;
@@ -204,6 +206,89 @@ describe('POST /v1/verify default status and card seams', () => {
     const res = await server.inject({ method: 'POST', url: '/v1/verify', payload: { proof: await proofFor(), chain, request, expectedAudience: SERVICE } });
     expect(res.json().ok).toBe(false);
     expect(res.json().reasons[0]).toMatch(/^status_/);
+  });
+});
+
+describe('POST /v1/verify reads only public addresses', () => {
+  const globalFetch = vi.fn();
+  afterEach(() => {
+    setOutboundFetch(undefined);
+    vi.unstubAllGlobals();
+    globalFetch.mockReset();
+  });
+
+  /** Production's SafeFetch over canned DNS and a canned transport; `sent` is every connection it would have made. */
+  const strict = (answer: (request: TransportRequest) => Partial<TransportResponse> = () => ({ status: 404 }), addresses = ['93.184.216.34']): string[] => {
+    const sent: string[] = [];
+    vi.stubGlobal('fetch', globalFetch);
+    setOutboundFetch(
+      createSafeFetch({
+        lookup: async (host) => (host === 'rebind.example' ? ['93.184.216.34', '10.0.0.5'] : addresses),
+        transport: async (sending) => {
+          sent.push(sending.url);
+          return { status: 200, headers: {}, body: new Uint8Array(), ...answer(sending) };
+        },
+      }),
+    );
+    return sent;
+  };
+  const keys = generateKeyPair();
+  const signerOf = (did: string) => new EnvSigner({ did, envVar: 'K', env: { K: keys.privateKey } });
+  const json = (value: unknown) => ({ body: new TextEncoder().encode(JSON.stringify(value)) });
+  const verifyAs = async (did: string, options: VerifyRouteOptions = {}) => {
+    const server = await start({ clock: () => NOW, ...options });
+    const proof = await kyaos.verifier.signRequestProof(request, signerOf(did), { audience: SERVICE, now: NOW });
+    return server.inject({ method: 'POST', url: '/v1/verify', payload: { proof, request, expectedAudience: SERVICE } });
+  };
+
+  it.each([
+    'did:web:127.0.0.1%3A4100:a',
+    'did:web:localhost:a',
+    'did:web:10.0.0.5:a',
+    'did:web:169.254.169.254:a',
+    'did:web:%5B%3A%3A1%5D:a',
+    'did:web:%5B%3A%3A127.0.0.1%5D:a',
+    'did:web:rebind.example:a',
+  ])('never connects for %s, and does not say why', async (did) => {
+    const sent = strict();
+    const res = await verifyAs(did);
+    expect(res.json()).toMatchObject({ ok: false, reasons: ['did_unresolved'], messages: [`could not resolve ${did}: the document could not be read`] });
+    expect(sent).toEqual([]);
+    expect(globalFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['http://169.254.169.254/latest/meta-data', 'https://10.0.0.5/', 'https://other.example/did.json'])('does not follow a redirect to %s', async (location) => {
+    const sent = strict(() => ({ status: 302, headers: { location } }));
+    expect((await verifyAs('did:web:evil.example:a')).json().reasons).toEqual(['did_unresolved']);
+    expect(sent).toEqual(['https://evil.example/a/did.json']);
+  });
+
+  it('does not connect to a private card endpoint named by a public DID document', async () => {
+    const did = 'did:web:evil.example:a';
+    const document = { ...buildDIDDocument(did, keys.publicKey), service: [{ id: '#card', type: 'KyaOsEntityCard', serviceEndpoint: 'https://10.0.0.5/card.json' }] };
+    const sent = strict(() => json(document));
+    const res = await verifyAs(did);
+    expect(new Set(sent)).toEqual(new Set(['https://evil.example/a/did.json']));
+    expect(res.body).not.toContain('10.0.0.5');
+  });
+
+  it('does not connect to a status list whose host resolves to a private address', async () => {
+    const sent = strict(undefined, ['10.0.0.5']);
+    const chain = valid.find((c) => c.name === 'two_hop_chain')!.input.chain;
+    const server = await start({ clock: () => NOW, resolveDid: fixtureSeams.resolveDid });
+    const res = await server.inject({ method: 'POST', url: '/v1/verify', payload: { proof: await proofFor(), chain, request, expectedAudience: SERVICE } });
+    expect(res.json().ok).toBe(false);
+    // The refusal is about the list, so the list was what the route tried to read.
+    expect(res.json().reasons[0]).toMatch(/^status_/);
+    expect(sent).toEqual([]);
+    expect(globalFetch).not.toHaveBeenCalled();
+  });
+
+  it('never repeats what a page that is not JSON said', async () => {
+    strict(() => ({ body: new TextEncoder().encode('ADMIN-token internal page') }));
+    const res = await verifyAs('did:web:evil.example:a');
+    expect(res.json().reasons).toEqual(['did_unresolved']);
+    expect(res.body).not.toContain('ADMIN');
   });
 });
 
