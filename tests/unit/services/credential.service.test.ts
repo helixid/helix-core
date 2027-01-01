@@ -236,15 +236,15 @@ describe('CredentialService', () => {
     });
 
     it('signs with the given signer and honours validUntil', async () => {
-      const [owned] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:catalog'], signer: ownerSigner, validUntil: new Date('2026-12-31T00:00:00Z') }, 'req');
+      const [owned] = await service.issueAttestations({ agentDid: childDid, capabilities: ['read:catalog'], signer: ownerSigner, validUntil: new Date('2098-12-31T00:00:00Z') }, 'req');
       expect(owned!.issuer).toBe(ownerDid);
-      expect(owned!.validUntil).toBe('2026-12-31T00:00:00.000Z');
+      expect(owned!.validUntil).toBe('2098-12-31T00:00:00.000Z');
       expect(await verifyCapabilityAttestation(owned, resolve, { trustedIssuers: [ownerDid] })).toMatchObject({ ok: true });
     });
 
     it('registers an owner-signed attestation after verifying it, once', async () => {
       const entry: BitstringStatusEntry = { type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: '9', statusListCredential: LIST_URL };
-      const attestation = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry }, ownerSigner);
+      const attestation = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2099-01-01T00:00:00Z', statusEntry: entry }, ownerSigner);
       const kept = await service.registerAttestation(childDid, attestation, 'req');
       expect(kept).toEqual(attestation);
       expect(await vcRepo.findByVcId(attestation.id)).toMatchObject({ issuerDid: ownerDid, statusListIndex: 9 });
@@ -262,15 +262,15 @@ describe('CredentialService', () => {
     it("registers an owner-signed attestation for an agent with a recorded limit only when it carries that limit", async () => {
       service.attachCustodialKeys({ signerFor: async () => undefined, isActiveAgent: async () => false, maxDelegationDepthOf: async (did) => (did === childDid ? 1 : undefined) });
       const entry = (index: string): BitstringStatusEntry => ({ type: 'BitstringStatusListEntry', statusPurpose: 'revocation', statusListIndex: index, statusListCredential: LIST_URL });
-      const without = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry('10') }, ownerSigner);
-      const other = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry('11'), maxDelegationDepth: 2 }, ownerSigner);
+      const without = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2099-01-01T00:00:00Z', statusEntry: entry('10') }, ownerSigner);
+      const other = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2099-01-01T00:00:00Z', statusEntry: entry('11'), maxDelegationDepth: 2 }, ownerSigner);
       const refused = { code: ErrorCode.VALIDATION_ERROR, httpStatus: 400, message: expect.stringContaining('maxDelegationDepth must be 1') };
       await expect(service.registerAttestation(childDid, without, 'req')).rejects.toMatchObject(refused);
       await expect(service.registerAttestation(childDid, other, 'req')).rejects.toMatchObject(refused);
-      const matching = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry('12'), maxDelegationDepth: 1 }, ownerSigner);
+      const matching = await buildCapabilityAttestation({ subjectDid: childDid, capability: 'read:catalog', validUntil: '2099-01-01T00:00:00Z', statusEntry: entry('12'), maxDelegationDepth: 1 }, ownerSigner);
       expect((await service.registerAttestation(childDid, matching, 'req')).credentialSubject.maxDelegationDepth).toBe(1);
       // An agent with no recorded limit takes what the owner signed.
-      const free = await buildCapabilityAttestation({ subjectDid: parentDid, capability: 'read:catalog', validUntil: '2027-01-01T00:00:00Z', statusEntry: entry('13') }, ownerSigner);
+      const free = await buildCapabilityAttestation({ subjectDid: parentDid, capability: 'read:catalog', validUntil: '2099-01-01T00:00:00Z', statusEntry: entry('13') }, ownerSigner);
       expect(await service.registerAttestation(parentDid, free, 'req')).toEqual(free);
     });
 
